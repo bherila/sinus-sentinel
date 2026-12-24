@@ -21,7 +21,6 @@ use sinus_core::error::Result;
 use sinus_core::gate::GateStartupMode;
 use sinus_core::mel::MelPatch;
 use sinus_core::pipeline::{Pipeline, PipelineConfig, PipelineResult, WindowRecord};
-use sinus_core::session::DetectedEvent;
 use sinus_core::synth;
 use sinus_core::types::EventType;
 
@@ -295,7 +294,7 @@ fn old_window(
         })
         .map(|hit| (hit, CandidateSource::Personalized))
         .or(native_hit.map(|hit| (hit, CandidateSource::Native)))
-        .filter(|(hit, _)| !m.vetoes(&features.embedding, hit.event_type))
+        .filter(|(hit, _)| !m.vetoes(&features.embedding, hit.event_type, hit.confidence))
 }
 
 /// Would the previous logic have fired this class with this score, on its own?
@@ -366,13 +365,6 @@ fn score_bits(w: &WindowRecord) -> Vec<(&'static str, u32)> {
         .collect();
     scores.sort_unstable();
     scores
-}
-
-/// Events in a fixed order: sessions that close together come out in any.
-fn sorted_events(result: &PipelineResult) -> Vec<DetectedEvent> {
-    let mut events = result.events.clone();
-    events.sort_by_key(|e| (e.start_ms, e.event_type.as_str()));
-    events
 }
 
 fn hit_bits(hit: Option<WindowHit>) -> Option<(EventType, u32)> {
@@ -474,7 +466,7 @@ fn off_is_bit_for_bit_the_previous_pipeline_and_on_only_reorders() {
                 old_fires_alone(&decision, &features, hit, w.energy_peak),
                 "window {i}: {candidate:?} was never eligible"
             );
-            assert!(!m.vetoes(&features.embedding, candidate.event_type));
+            assert!(!m.vetoes(&features.embedding, hit.event_type, hit.confidence));
             if source == CandidateSource::Personalized {
                 assert!(candidate.base_score >= SIM_THRESHOLD);
                 let neg = m.nearest_negative(&features.embedding, candidate.event_type);
@@ -492,8 +484,8 @@ fn off_is_bit_for_bit_the_previous_pipeline_and_on_only_reorders() {
     }
 
     // Whole events too: times, durations, levels, embeddings.
-    assert_eq!(sorted_events(&off), sorted_events(&unprofiled));
-    assert_ne!(sorted_events(&off), sorted_events(&on));
+    assert_eq!(off.events, unprofiled.events);
+    assert_ne!(off.events, on.events);
 
     // The sweep is only evidence if it reached each case.
     let cases = [
@@ -744,7 +736,7 @@ fn ten_decibels_of_gain_change_no_decision() {
         let b = run(cfg.clone(), embedder.clone(), m, &loud);
 
         // The levels really did move…
-        let peak = |r: &PipelineResult| sorted_events(r)[0].peak_dbfs.unwrap();
+        let peak = |r: &PipelineResult| r.events[0].peak_dbfs.unwrap();
         let moved = peak(&b) - peak(&a);
         assert!((moved - 10.0).abs() < 0.01, "{moved}");
         // …and nothing the ranker decides from did.
