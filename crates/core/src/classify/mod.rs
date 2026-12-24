@@ -6,11 +6,13 @@
 //! - [`proto`]: Phase B-lite few-shot [`PrototypeMatcher`].
 //! - [`decision`]: stage-④ [`DecisionEngine`] (thresholds, weak-class coincidence,
 //!   speech guard).
+//! - [`uncertainty`]: how contested a firing decision was, for later review.
 
 pub mod decision;
 pub mod embed;
 pub mod native;
 pub mod proto;
+pub mod uncertainty;
 
 #[cfg(feature = "onnx")]
 pub mod yamnet;

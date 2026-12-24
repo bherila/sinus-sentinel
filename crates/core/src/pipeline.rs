@@ -23,13 +23,14 @@ use crate::classify::decision::{DecisionEngine, WindowHit, WindowScores};
 use crate::classify::embed::Embedder;
 use crate::classify::native::AudiosetMap;
 use crate::classify::proto::PrototypeMatcher;
+use crate::classify::uncertainty;
 use crate::error::Result;
 use crate::gate::{Gate, GateDiagnostics, GateEdge, GateStartupMode};
 use crate::mel::{
     MelFrontend, MelPatch, MelScratch, FRAME_LEN, HOP_LEN, N_MEL, PATCH_FRAMES, PATCH_HOP_FRAMES,
 };
 use crate::session::{DetectedEvent, SessionConfig, Sessionizer, WindowLevels, WindowObservation};
-use crate::types::{Event, EventType, Source};
+use crate::types::{Event, EventType, ScoreSource, Source};
 
 /// Pipeline tuning — the per-stage configs (SPEC §4.1).
 #[derive(Debug, Clone, Default)]
@@ -506,19 +507,18 @@ impl<E: Embedder> Pipeline<E> {
                 // native label (notably nose-blow-as-sneeze and sniff-as-cough),
                 // while still applying the normal threshold, energy, and speech
                 // guards to the personalized candidate.
-                let hit = proto_hit
-                    .and_then(|personalized| {
-                        let personalized_scores = WindowScores::merge(
-                            &crate::classify::native::NativeScores {
-                                speech: native.speech,
-                                ..Default::default()
-                            },
-                            &[personalized],
-                            energy_peak,
-                        );
-                        self.decision.decide(&personalized_scores)
-                    })
-                    .or(native_hit);
+                let personalized_hit = proto_hit.and_then(|personalized| {
+                    let personalized_scores = WindowScores::merge(
+                        &crate::classify::native::NativeScores {
+                            speech: native.speech,
+                            ..Default::default()
+                        },
+                        &[personalized],
+                        energy_peak,
+                    );
+                    self.decision.decide(&personalized_scores)
+                });
+                let hit = personalized_hit.or(native_hit);
                 // A reported false positive vetoes every path, native included —
                 // a negative enrolled from a bad detection must suppress the
                 // same sound even when YAMNet (not a prototype) produced the
@@ -539,12 +539,24 @@ impl<E: Embedder> Pipeline<E> {
                 sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
 
                 if let Some(h) = hit {
+                    // Measured once the decision is final. A merged score can only
+                    // win as `native_hit` on its native part: the same class's
+                    // similarity would have passed the same guards above.
+                    let (win_source, taught) = match (&personalized_hit, &self.proto) {
+                        (Some(_), Some(m)) => (
+                            ScoreSource::Prototype,
+                            m.active_similarities(&features.embedding),
+                        ),
+                        _ => (ScoreSource::Native, Vec::new()),
+                    };
+                    let uncertainty = uncertainty::assess(&h, win_source, &native, &taught);
                     for ev in st.sessionizer.observe(WindowObservation {
                         event_type: h.event_type,
                         confidence: h.confidence,
                         timestamp_ms: time_ms,
                         energy_peak,
                         levels,
+                        uncertainty: Some(uncertainty),
                         embedding: features.embedding.clone(),
                     }) {
                         out.events.push(ev);
@@ -580,6 +592,7 @@ impl<E: Embedder> Pipeline<E> {
             peak_dbfs: d.peak_dbfs,
             mean_dbfs: d.mean_dbfs,
             noise_floor_dbfs: d.noise_floor_dbfs,
+            uncertainty: d.uncertainty,
             model_version: ctx.model_version.clone(),
             source: ctx.source,
             device_id: ctx.device_id.clone(),
@@ -691,6 +704,7 @@ mod tests {
     use crate::classify::native::AudiosetMap;
     use crate::classify::proto::{Enrollment, PrototypeMatcher};
     use crate::synth;
+    use crate::types::{DecisionUncertainty, RunnerUpClass};
 
     /// Silence in → gate stays shut → no windows analyzed, no events.
     #[test]
@@ -805,6 +819,54 @@ mod tests {
             .events
             .iter()
             .all(|event| event.event_type == EventType::NoseBlow));
+        // One taught class has no rival on its own scale, so the event names what
+        // YAMNet heard instead and claims no margin over it.
+        assert_eq!(
+            result.events[0].uncertainty,
+            Some(DecisionUncertainty {
+                win_source: ScoreSource::Prototype,
+                runner_up: Some(RunnerUpClass::Event(EventType::Sneeze)),
+                runner_up_score: Some(0.99),
+                margin: None,
+            })
+        );
+    }
+
+    /// A native win records its margin over the next YAMNet class, all the way to
+    /// the persistable event.
+    #[test]
+    fn native_event_records_its_runner_up() {
+        let mut native_scores = vec![0.0; crate::classify::embed::AUDIOSET_CLASSES];
+        native_scores[AudiosetMap::default().cough] = 0.5;
+        native_scores[AudiosetMap::default().sniff] = 0.4375;
+        let embedder = MockEmbedder {
+            features: WindowFeatures {
+                audioset_scores: Some(native_scores),
+                embedding: Vec::new(),
+                energy_peak: true,
+            },
+            version: "test".to_string(),
+        };
+        let pipeline = Pipeline::new(PipelineConfig::default(), embedder);
+        let result = pipeline
+            .process(&synth::sine(16_000 * 2, 16_000, 500.0, 0.8))
+            .unwrap();
+        let expected = Some(DecisionUncertainty {
+            win_source: ScoreSource::Native,
+            runner_up: Some(RunnerUpClass::Event(EventType::Sniffle)),
+            runner_up_score: Some(0.4375),
+            margin: Some(0.0625),
+        });
+        assert_eq!(result.events[0].uncertainty, expected);
+        let context = EventContext {
+            base_time: chrono::Utc::now(),
+            tz_offset_min: 0,
+            source: Source::DesktopMac,
+            device_id: "dev".to_string(),
+            model_version: "test".to_string(),
+        };
+        let event = pipeline.to_event(&result.events[0], &context);
+        assert_eq!(event.uncertainty, expected);
     }
 
     #[test]

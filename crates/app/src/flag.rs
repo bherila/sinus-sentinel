@@ -248,6 +248,7 @@ mod tests {
             peak_dbfs: Some(-15.0),
             mean_dbfs: Some(-28.0),
             noise_floor_dbfs: Some(-55.0),
+            uncertainty: None,
             model_version: "test@0".into(),
             source: Source::DesktopMac,
             device_id: "capture-device".into(),

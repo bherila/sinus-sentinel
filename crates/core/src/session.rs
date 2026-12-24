@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use crate::types::EventType;
+use crate::types::{DecisionUncertainty, EventType};
 
 /// Sessionizer tuning (SPEC §4.1 ⑤).
 #[derive(Debug, Clone)]
@@ -78,6 +78,8 @@ pub struct WindowObservation {
     pub energy_peak: bool,
     /// Loudness of this window, when the gate retained the hops behind it.
     pub levels: Option<WindowLevels>,
+    /// How contested this window's decision was, when the pipeline measured it.
+    pub uncertainty: Option<DecisionUncertainty>,
     /// Backbone embedding of the window (empty when unavailable). The closed
     /// event carries the embedding of its highest-confidence window so a false
     /// positive can later be enrolled as a negative example.
@@ -102,6 +104,8 @@ pub struct DetectedEvent {
     /// The adaptive noise floor when the event started, dBFS. `peak - floor` is
     /// how loud the sound was relative to the room.
     pub noise_floor_dbfs: Option<f32>,
+    /// How contested the decision was in the highest-confidence window.
+    pub uncertainty: Option<DecisionUncertainty>,
     /// Embedding of the highest-confidence window in the session (empty when the
     /// backbone produced none). Kept locally only — never uploaded.
     pub embedding: Vec<f32>,
@@ -115,6 +119,7 @@ struct OpenSession {
     bursts: i64,
     last_peak_ms: Option<i64>,
     best_embedding: Vec<f32>,
+    best_uncertainty: Option<DecisionUncertainty>,
     /// Running loudness. Peak is a max; the mean accumulates linear power over
     /// non-overlapping hops; the floor is captured once, at onset.
     peak_dbfs: Option<f32>,
@@ -181,6 +186,7 @@ impl Sessionizer {
             peak_dbfs: s.peak_dbfs,
             mean_dbfs: s.mean_dbfs(),
             noise_floor_dbfs: s.noise_floor_dbfs,
+            uncertainty: s.best_uncertainty,
             embedding: s.best_embedding,
         };
         self.cooldown_until
@@ -239,6 +245,7 @@ impl Sessionizer {
                 if obs.confidence > session.max_conf {
                     session.max_conf = obs.confidence;
                     session.best_embedding = obs.embedding.clone();
+                    session.best_uncertainty = obs.uncertainty;
                 }
                 Self::record_peak(session, &obs, self.cfg.peak_min_gap_ms);
                 session.absorb_levels(obs.levels);
@@ -251,6 +258,7 @@ impl Sessionizer {
                     bursts: 0,
                     last_peak_ms: None,
                     best_embedding: obs.embedding.clone(),
+                    best_uncertainty: obs.uncertainty,
                     peak_dbfs: None,
                     power_sum: 0.0,
                     mean_hops: 0,
@@ -282,6 +290,7 @@ mod tests {
             confidence: conf,
             timestamp_ms: t,
             energy_peak: peak,
+            uncertainty: None,
             embedding: Vec::new(),
         }
     }
@@ -369,6 +378,28 @@ mod tests {
         let events = s.flush();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].embedding, vec![0.0, 1.0]);
+    }
+
+    #[test]
+    fn event_carries_uncertainty_of_highest_confidence_window() {
+        use crate::types::{RunnerUpClass, ScoreSource};
+        let contested = |margin: f32| {
+            Some(DecisionUncertainty {
+                win_source: ScoreSource::Native,
+                runner_up: Some(RunnerUpClass::Event(EventType::Sniffle)),
+                runner_up_score: Some(0.3),
+                margin: Some(margin),
+            })
+        };
+        let mut s = Sessionizer::with_defaults();
+        for (t, confidence, margin) in [(0, 0.4, 0.1), (500, 0.9, 0.6), (1000, 0.5, 0.2)] {
+            let mut window = obs(EventType::Cough, t, confidence, false);
+            window.uncertainty = contested(margin);
+            s.observe(window);
+        }
+        let events = s.flush();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].uncertainty, contested(0.6));
     }
 
     #[test]

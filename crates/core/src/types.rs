@@ -111,6 +111,74 @@ impl Source {
     }
 }
 
+/// Which score scale a detection won on. The two do not compare: a native score
+/// is a YAMNet class confidence, a prototype score is a cosine similarity to the
+/// user's own examples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScoreSource {
+    Native,
+    Prototype,
+}
+
+impl ScoreSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScoreSource::Native => "native",
+            ScoreSource::Prototype => "prototype",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ScoreSource> {
+        [ScoreSource::Native, ScoreSource::Prototype]
+            .into_iter()
+            .find(|source| source.as_str() == s)
+    }
+}
+
+/// What can stand second to a detection: another event class, or one of the two
+/// background sounds these events are commonly confused with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunnerUpClass {
+    Speech,
+    Breathing,
+    #[serde(untagged)]
+    Event(EventType),
+}
+
+impl RunnerUpClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RunnerUpClass::Speech => "speech",
+            RunnerUpClass::Breathing => "breathing",
+            RunnerUpClass::Event(class) => class.as_str(),
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<RunnerUpClass> {
+        match s {
+            "speech" => Some(RunnerUpClass::Speech),
+            "breathing" => Some(RunnerUpClass::Breathing),
+            _ => EventType::parse(s).map(RunnerUpClass::Event),
+        }
+    }
+}
+
+/// How contested an event's decision was, taken from the window that supplied its
+/// confidence. Metadata only: it is measured after the decision and never feeds
+/// back into one. See [`crate::classify::uncertainty`] for the exact definition.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DecisionUncertainty {
+    pub win_source: ScoreSource,
+    /// The strongest alternative, or `None` when nothing else scored.
+    pub runner_up: Option<RunnerUpClass>,
+    pub runner_up_score: Option<f32>,
+    /// `confidence - runner_up_score`, only when both are on the `win_source`
+    /// scale. Negative when a guard held back a class that scored higher.
+    pub margin: Option<f32>,
+}
+
 /// A stored respiratory event — mirrors the `events` table (SPEC §4.2) and the
 /// per-event payload of the batch upload contract (SPEC §7).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -136,6 +204,10 @@ pub struct Event {
     /// the sound's loudness relative to the room.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub noise_floor_dbfs: Option<f32>,
+    /// How contested the decision was. `None` for events recorded before it was
+    /// captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncertainty: Option<DecisionUncertainty>,
     pub model_version: String,
     pub source: Source,
     /// Stable per-install UUID.
@@ -199,6 +271,26 @@ mod tests {
     fn serde_uses_snake_case() {
         let j = serde_json::to_string(&EventType::SnortSuck).unwrap();
         assert_eq!(j, "\"snort_suck\"");
+    }
+
+    #[test]
+    fn runner_up_and_source_names_roundtrip() {
+        let mut classes: Vec<_> = EventType::ALL
+            .into_iter()
+            .map(RunnerUpClass::Event)
+            .collect();
+        classes.extend([RunnerUpClass::Speech, RunnerUpClass::Breathing]);
+        for class in classes {
+            assert_eq!(RunnerUpClass::parse(class.as_str()), Some(class));
+            let json = serde_json::to_string(&class).unwrap();
+            assert_eq!(json, format!("\"{}\"", class.as_str()));
+            assert_eq!(serde_json::from_str::<RunnerUpClass>(&json).unwrap(), class);
+        }
+        assert_eq!(RunnerUpClass::parse("keyboard"), None);
+        for source in [ScoreSource::Native, ScoreSource::Prototype] {
+            assert_eq!(ScoreSource::parse(source.as_str()), Some(source));
+        }
+        assert_eq!(ScoreSource::parse("nope"), None);
     }
 
     #[test]

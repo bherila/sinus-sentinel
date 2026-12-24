@@ -166,6 +166,18 @@ impl PrototypeMatcher {
             .collect()
     }
 
+    /// [`similarities`](Self::similarities) for the classes with enough examples
+    /// to fire ([`MIN_POSITIVE_EXAMPLES`]) — the ones a match is contested by.
+    pub fn active_similarities(&self, embedding: &[f32]) -> Vec<(EventType, f32)> {
+        let mut similarities = self.similarities(embedding);
+        similarities.retain(|(class, _)| {
+            self.prototypes.iter().any(|prototype| {
+                prototype.class == *class && prototype.examples >= MIN_POSITIVE_EXAMPLES
+            })
+        });
+        similarities
+    }
+
     /// Cosine similarity to the nearest negative that applies to `class` — an
     /// unscoped one (a plain false-positive report) or one scoped to this class
     /// (half of a correction). −1 if none applies.
@@ -188,12 +200,7 @@ impl PrototypeMatcher {
     /// and the runner-up positive class by `negative_margin`. Returns `None` if
     /// nothing qualifies.
     pub fn best_match(&self, embedding: &[f32]) -> Option<(EventType, f32)> {
-        let mut similarities = self.similarities(embedding);
-        similarities.retain(|(class, _)| {
-            self.prototypes.iter().any(|prototype| {
-                prototype.class == *class && prototype.examples >= MIN_POSITIVE_EXAMPLES
-            })
-        });
+        let mut similarities = self.active_similarities(embedding);
         similarities.sort_by(|a, b| b.1.total_cmp(&a.1));
         let &(class, best) = similarities.first()?;
         let runner_up = similarities.get(1).map(|(_, sim)| *sim).unwrap_or(-1.0);
