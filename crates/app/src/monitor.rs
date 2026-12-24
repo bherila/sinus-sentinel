@@ -604,6 +604,21 @@ mod tests {
         assert_eq!(profile(engine.store()), None);
     }
 
+    /// A take started before any room was heard is still learned from, but does
+    /// not record a dB-over-room figure made up from the default floor.
+    #[test]
+    fn take_snr_is_unknown_until_the_room_has_been_heard() {
+        let mut engine = engine();
+        engine.start_session(Utc::now(), 0);
+        engine.push_pcm_16k(&vec![0.0; 16_000 * 8]).unwrap();
+        engine.begin_take();
+        let tone = synth::sine(teach::TEACH_TAKE_SAMPLES, 16_000, 300.0, 0.3);
+        let result = engine.enroll_take(EventType::Hawk, &tone).unwrap();
+        assert!(result.peak_dbfs.is_some());
+        assert_eq!(result.peak_snr_db, None);
+        assert_eq!(engine.store().enrollments().unwrap()[0].peak_snr_db, None);
+    }
+
     /// A sound held for the whole take gets adopted as the room by the time the
     /// take ends; the recorded SNR must still use the floor from before it.
     #[test]

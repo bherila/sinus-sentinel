@@ -31,11 +31,12 @@ use crate::error::Result;
 use crate::gate::{Gate, GateDiagnostics, GateEdge, GateStartupMode};
 use crate::mel::{
     MelFrontend, MelPatch, MelScratch, FRAME_LEN, HOP_LEN, N_MEL, PATCH_FRAMES, PATCH_HOP_FRAMES,
+    PATCH_SAMPLES,
 };
 use crate::session::{
     power_to_dbfs, DetectedEvent, SessionConfig, Sessionizer, WindowLevels, WindowObservation,
 };
-use crate::types::{peak_snr_db, Event, EventType, ScoreSource, Source};
+use crate::types::{Event, EventType, ScoreSource, Source};
 
 /// Pipeline tuning — the per-stage configs (SPEC §4.1).
 #[derive(Debug, Clone, Default)]
@@ -277,8 +278,12 @@ impl StreamState {
     ///   session summing across its windows averages each hop precisely once.
     ///   Averaging the full spans instead would double-count every interior hop.
     ///
-    /// `window_mean_dbfs` is the exception: it describes this one patch, so it
-    /// covers the whole span and is never combined across windows.
+    /// `window_peak_dbfs` and `window_mean_dbfs` are for this one patch and are
+    /// never combined across windows. They cover every sample the patch embeds,
+    /// so they also take in `tail`: the audio past `hop_end` where the patch ends
+    /// partway through a hop. It is measured from the retained raw samples, which
+    /// hold the whole patch by the time it is ready, so the result does not
+    /// depend on whether the gate has received the rest of that hop.
     ///
     /// The mean is accumulated as linear power (`10^(dB/10)`); averaging dB
     /// values directly is meaningless. Returns `None` when the span retains no
@@ -288,12 +293,14 @@ impl StreamState {
         hop_start: usize,
         hop_end: usize,
         stride: usize,
+        tail: &[f32],
     ) -> Option<WindowLevels> {
         let mut peak_dbfs = f32::NEG_INFINITY;
         let mut power_sum = 0.0f64;
         let mut mean_hops = 0u32;
-        let mut window_power = 0.0f64;
-        let mut window_hops = 0u32;
+        let hop = self.gate.config().hop_samples();
+        let mut window_energy = 0.0f64;
+        let mut window_samples = 0usize;
         let mut floor_dbfs = None;
         let mean_end = (hop_start + stride).min(hop_end);
 
@@ -307,8 +314,8 @@ impl StreamState {
             }
             peak_dbfs = peak_dbfs.max(rms_db);
             let power = 10f64.powf(rms_db as f64 / 10.0);
-            window_power += power;
-            window_hops += 1;
+            window_energy += power * hop as f64;
+            window_samples += hop;
             if k < mean_end {
                 power_sum += power;
                 mean_hops += 1;
@@ -319,13 +326,35 @@ impl StreamState {
             return None;
         }
 
+        let mut window_peak_dbfs = peak_dbfs;
+        for part in tail.chunks(hop) {
+            let rms_db = crate::gate::rms_dbfs(part);
+            window_peak_dbfs = window_peak_dbfs.max(rms_db);
+            window_energy += 10f64.powf(rms_db as f64 / 10.0) * part.len() as f64;
+            window_samples += part.len();
+        }
+
         Some(WindowLevels {
             peak_dbfs,
             power_sum,
             mean_hops,
-            window_mean_dbfs: power_to_dbfs(window_power, window_hops),
+            window_peak_dbfs,
+            window_mean_dbfs: power_to_dbfs(window_energy, window_samples),
             floor_dbfs: floor_dbfs.unwrap_or(peak_dbfs),
         })
+    }
+
+    /// The part of the patch starting at `frame_start` that lies at or beyond
+    /// absolute hop `hop_end`.
+    fn patch_tail(&self, frame_start: usize, hop_end: usize) -> Vec<f32> {
+        let from = hop_end * self.gate.config().hop_samples();
+        let to = frame_start * HOP_LEN + PATCH_SAMPLES;
+        self.raw_samples
+            .iter()
+            .skip(from - self.raw_base_sample)
+            .take(to.saturating_sub(from))
+            .copied()
+            .collect()
     }
 
     /// Drop rolling state that no later patch can reference (bounded memory for a
@@ -489,7 +518,8 @@ impl<E: Embedder> Pipeline<E> {
             let time_ms =
                 (p * PATCH_HOP_FRAMES * HOP_LEN * 1000 / crate::types::SAMPLE_RATE as usize) as i64;
             let (is_active, energy_peak) = st.patch_activity(hop_start, hop_end, preroll);
-            let levels = st.patch_levels(hop_start, hop_end, hops_per_patch_hop);
+            let tail = st.patch_tail(frame_start, hop_end);
+            let levels = st.patch_levels(hop_start, hop_end, hops_per_patch_hop, &tail);
 
             if !is_active {
                 out.windows.push(WindowRecord {
@@ -649,7 +679,8 @@ impl<E: Embedder> Pipeline<E> {
                 .as_ref()
                 .map_or(&no_profiles, PrototypeMatcher::loudness_profiles),
             source,
-            levels.and_then(|l| peak_snr_db(Some(l.peak_dbfs), Some(l.floor_dbfs))),
+            // The figure profiles are learned from, over the same samples.
+            levels.map(|l| l.loudness().peak_snr_db()),
             baseline,
             rivals,
         )
@@ -1197,6 +1228,100 @@ mod tests {
             event.peak_dbfs.unwrap() > loudness.peak_dbfs + 10.0,
             "a louder window must follow for this test to mean anything: {event:?}"
         );
+    }
+
+    /// Reports cough, most confidently for its `winner`-th window.
+    struct WinnerAt {
+        winner: usize,
+        next: std::cell::Cell<usize>,
+    }
+
+    impl Embedder for WinnerAt {
+        fn embed(&self, _: &MelPatch, energy_peak: bool) -> Result<WindowFeatures> {
+            let n = self.next.replace(self.next.get() + 1);
+            let mut scores = vec![0.0; crate::classify::embed::AUDIOSET_CLASSES];
+            scores[AudiosetMap::default().cough] = if n == self.winner { 0.9 } else { 0.6 };
+            Ok(WindowFeatures {
+                audioset_scores: Some(scores),
+                embedding: vec![n as f32],
+                energy_peak,
+            })
+        }
+
+        fn model_version(&self) -> String {
+            "winner-at".to_string()
+        }
+    }
+
+    /// A patch ends 25 ms into a gate hop. A transient confined to that piece is
+    /// part of the embedding, so the retained levels must include it, while the
+    /// event-wide levels keep counting whole hops only.
+    #[test]
+    fn retained_levels_include_the_patchs_partial_last_hop() {
+        const WINNER: usize = 3;
+        let mut cfg = PipelineConfig::default();
+        cfg.loudness.enabled = true; // so the live SNR is reported
+        let hop = cfg.gate.hop_samples();
+        let start = WINNER * PATCH_HOP_FRAMES * HOP_LEN;
+        let end = start + PATCH_SAMPLES;
+        assert_eq!((end - start) % hop, 400, "25 ms past the last whole hop");
+
+        // Tone throughout, so every window is active and fires.
+        let mut signal = synth::sine(end, 16_000, 300.0, 0.05);
+        signal[end - 400..].fill(0.9);
+        let ends_with_patch = signal.clone();
+        signal.extend(synth::sine(16_000 * 2, 16_000, 300.0, 0.05));
+
+        let power = |samples: &[f32]| {
+            samples.iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / samples.len() as f64
+        };
+        let db = |power: f64| (10.0 * power.log10()) as f32;
+        let patch = &signal[start..end];
+        let (peak, mean) = (db(power(&patch[15_200..])), db(power(patch)));
+        let tone = db(power(&patch[..15_200]));
+        assert!(peak > tone + 20.0 && mean > tone + 5.0);
+
+        let embedder = || WinnerAt {
+            winner: WINNER,
+            next: Default::default(),
+        };
+        for signal in [ends_with_patch, signal] {
+            let result = Pipeline::new(cfg.clone(), embedder())
+                .process(&signal)
+                .unwrap();
+            let [event] = &result.events[..] else {
+                panic!("one sustained event: {:?}", result.events);
+            };
+            assert_eq!(event.embedding, [WINNER as f32]);
+            let loudness = event.embedding_loudness.unwrap();
+            assert!((loudness.peak_dbfs - peak).abs() < 0.01, "{loudness:?}");
+            assert!((loudness.mean_dbfs - mean).abs() < 0.01, "{loudness:?}");
+
+            // Event-wide: the loudest whole hop, whose level is well under the
+            // transient's own, and nothing at all of a hop that never completed.
+            let loudest_hop = signal
+                .chunks_exact(hop)
+                .map(|samples| db(power(samples)))
+                .fold(f32::NEG_INFINITY, f32::max);
+            let event_peak = event.peak_dbfs.unwrap();
+            assert!((event_peak - loudest_hop).abs() < 0.01, "{event_peak}");
+            assert!(event_peak < loudness.peak_dbfs - 2.0);
+
+            // Ranking compares the very figure a profile would be learned from.
+            let ranking = result.windows[WINNER].loudness.as_ref().unwrap();
+            assert_eq!(ranking.peak_snr_db, Some(loudness.peak_snr_db()));
+
+            // However the samples arrive, down to splitting the partial hop.
+            for chunk in [1, 399, 777, end - 200, end] {
+                let mut streaming = StreamingPipeline::new(cfg.clone(), embedder());
+                let mut events = Vec::new();
+                for samples in signal.chunks(chunk) {
+                    events.extend(streaming.push(samples).unwrap());
+                }
+                events.extend(streaming.flush().unwrap());
+                assert_eq!(events, result.events, "chunks of {chunk}");
+            }
+        }
     }
 
     /// Collecting levels changes no decision: replaying the pipeline's own hits

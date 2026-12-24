@@ -186,7 +186,12 @@ version and `capture_device_id`; `event_feedback` copies them along with the
 embedding. A guided Teach take stores the peak of its embedded window as
 `peak_dbfs` (absolute, so diagnostic only) and `peak_snr_db` over the floor in
 effect just before the take, since a sustained take can itself be adopted as the
-room. Unknown values, including every row from before these columns, stay NULL.
+room. Both cover every sample of the embedded window, including the 25 ms it
+runs into its last 50 ms hop, which the event-wide columns do not count. The
+floor before a take is known only once startup calibration has adopted a stable
+room or, failing that, half the 10 s ambient horizon has held usable audio;
+until then `peak_snr_db` is left NULL rather than measured from the default
+floor. Unknown values, including every row from before these columns, stay NULL.
 Apart from a take's `peak_dbfs`, which syncs with the enrollment, they are local
 for now. Only the disabled loudness ranking (§4.1 ④) reads them, and only rows
 whose `capture_device_id` is this device.

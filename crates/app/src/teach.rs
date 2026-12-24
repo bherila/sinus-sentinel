@@ -118,7 +118,9 @@ impl TeachResult {
 ///
 /// `room_floor_dbfs` must be the adaptive floor from *before* the take: a sound
 /// held for the whole three seconds can itself be adopted as the room, which
-/// would make a loud take look quiet. Loudness does not influence scoring.
+/// would make a loud take look quiet. Pass `None` when the room is not known
+/// yet, which leaves the take's dB over the room unrecorded. Loudness does not
+/// influence scoring.
 pub fn enroll_take<E: Embedder>(
     store: &Store,
     pipeline: &StreamingPipeline<E>,
@@ -207,16 +209,18 @@ pub fn score_embedding(store: &Store, class: EventType, embedding: &[f32]) -> Re
     Ok((same, same - other))
 }
 
-/// Loudest 50 ms hop in a buffer, dBFS — the same measure events record, so a
-/// take that matches poorly can be checked against how loud it actually was.
+/// Loudest 50 ms hop in a buffer, dBFS — the same measure a detection retains
+/// for its embedded window, so takes and detections can be compared. A shorter
+/// piece left at the end is measured on its own, so no audio goes unheard.
 /// `None` for a buffer shorter than one hop.
 pub fn peak_dbfs(samples: &[f32]) -> Option<f32> {
     const HOP: usize = SAMPLE_RATE as usize / 20;
 
+    if samples.len() < HOP {
+        return None;
+    }
     samples
-        .as_chunks::<HOP>()
-        .0
-        .iter()
+        .chunks(HOP)
         .map(|hop| {
             let sum_sq: f64 = hop.iter().map(|&x| (x as f64) * (x as f64)).sum();
             let rms = (sum_sq / hop.len() as f64).sqrt();
@@ -558,6 +562,16 @@ mod tests {
             .embed_patch(&loudest_patch(&samples).unwrap(), true)
             .unwrap();
         assert_eq!(stored.enrollment.embedding, expected);
+    }
+
+    /// The embedded window ends 25 ms into a hop; sound there is measured too.
+    #[test]
+    fn peak_includes_a_partial_last_hop() {
+        let mut samples = vec![0.01; 15_600];
+        samples[15_200..].fill(0.5);
+        let expected = 20.0 * 0.5f32.log10();
+        assert!((peak_dbfs(&samples).unwrap() - expected).abs() < 1e-3);
+        assert_eq!(peak_dbfs(&samples[..799]), None);
     }
 
     /// An unknown floor yields no SNR and otherwise the same training result.
