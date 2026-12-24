@@ -6,6 +6,7 @@
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
+use crate::classify::loudness::LoudnessSample;
 use crate::classify::proto::Enrollment;
 use crate::error::{Error, Result};
 use crate::session::DetectedEvent;
@@ -1997,6 +1998,47 @@ impl Store {
             .collect())
     }
 
+    /// Loudness of every positive in [`classifier_enrollments`], from the exact
+    /// window that was embedded. Includes feedback on events another device
+    /// recorded. Levels and device are `None` where they were never recorded or
+    /// not synced, as for takes pulled from another machine: unknown is left to
+    /// the reader to reject, never presumed to be this device.
+    ///
+    /// [`classifier_enrollments`]: Self::classifier_enrollments
+    pub fn classifier_loudness_samples(&self) -> Result<Vec<LoudnessSample>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT class, peak_snr_db, capture_device_id
+               FROM enrollment_examples
+              WHERE deleted = 0 AND source_event_uuid IS NULL AND is_negative = 0
+             UNION ALL
+             SELECT CASE feedback.state
+                        WHEN 'corrected' THEN feedback.target_class
+                        ELSE feedback.original_class
+                    END,
+                    feedback.peak_dbfs - feedback.noise_floor_dbfs,
+                    feedback.capture_device_id
+               FROM event_feedback feedback
+              WHERE feedback.embedding IS NOT NULL
+                AND feedback.state IN ('confirmed', 'corrected')",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        let mut samples = Vec::new();
+        for row in rows {
+            let (class, peak_snr_db, capture_device_id) = row?;
+            // An unknown class is reported when the matcher itself is loaded.
+            if let Some(class) = EventType::parse(&class) {
+                samples.push(LoudnessSample {
+                    class,
+                    peak_snr_db,
+                    capture_device_id,
+                });
+            }
+        }
+        Ok(samples)
+    }
+
     /// Positive matcher examples per class, including virtual feedback-derived
     /// positives and excluding obsolete physical source rows.
     pub fn classifier_enrollment_counts(
@@ -2579,6 +2621,117 @@ mod tests {
         // The event keeps its own, session-wide levels.
         let stored = store.get_event(&event.uuid).unwrap().unwrap();
         assert_eq!(stored.peak_dbfs, event.peak_dbfs);
+    }
+
+    /// The loudness samples cover exactly the matcher's positives, each with its
+    /// own window's level and device, and nothing filled in where none is known.
+    #[test]
+    fn loudness_samples_follow_the_matchers_positives() {
+        let store = Store::open_in_memory().unwrap();
+        let take = |class, is_negative, peak_snr_db, capture_device_id| {
+            store
+                .add_enrollment_full(EnrollmentInsert {
+                    class,
+                    embedding: &[0.1, 0.2],
+                    is_negative,
+                    similarity: None,
+                    separation: None,
+                    peak_dbfs: Some(-20.0),
+                    peak_snr_db,
+                    capture_device_id,
+                    model_version: None,
+                    source_event_uuid: None,
+                    negative_scoped: false,
+                })
+                .unwrap()
+        };
+        take(EventType::Hawk, false, Some(24.5), Some("here"));
+        take(EventType::Hawk, false, Some(30.0), Some("elsewhere"));
+        take(EventType::Hawk, false, None, None);
+        take(EventType::Hawk, true, Some(50.0), Some("here"));
+
+        for (uuid, state, target) in [
+            ("ok", EventFeedbackState::Confirmed, None),
+            (
+                "fix",
+                EventFeedbackState::Corrected,
+                Some(EventType::NoseBlow),
+            ),
+            ("bad", EventFeedbackState::FalsePositive, None),
+        ] {
+            let event = sample_event(uuid);
+            store.insert_event(&event).unwrap();
+            store
+                .put_event_embedding_full(EventEmbeddingInsert {
+                    event_uuid: uuid,
+                    embedding: &[0.1, 0.2],
+                    loudness: Some(WINDOW),
+                    model_version: None,
+                    capture_device_id: Some("mic-device"),
+                })
+                .unwrap();
+            store
+                .apply_event_feedback(uuid, feedback_input(state, target))
+                .unwrap();
+        }
+
+        // Feedback on events another device recorded has no event here.
+        let remote = |uuid: &str, state, target_class| EventFeedback {
+            event_uuid: uuid.to_string(),
+            original_class: EventType::Cough,
+            state,
+            target_class,
+            embedding: Some(vec![0.1, 0.2]),
+            embedding_dim: Some(2),
+            model_version: None,
+            peak_dbfs: Some(-20.0),
+            mean_dbfs: Some(-30.0),
+            noise_floor_dbfs: Some(-60.0),
+            capture_device_id: Some("phone".to_string()),
+            actor_device_id: "phone".to_string(),
+            feedback_updated_at: "2026-07-01T09:00:00.000001Z".to_string(),
+            synced_at: None,
+            server_revision: 1,
+        };
+        store
+            .reconcile_feedback(
+                &[
+                    remote("remote-ok", EventFeedbackState::Confirmed, None),
+                    remote(
+                        "remote-fix",
+                        EventFeedbackState::Corrected,
+                        Some(EventType::Sniffle),
+                    ),
+                    remote("remote-bad", EventFeedbackState::FalsePositive, None),
+                ],
+                None,
+            )
+            .unwrap();
+        assert!(store.get_event("remote-ok").unwrap().is_none());
+
+        let sample = |class, peak_snr_db, device: Option<&str>| LoudnessSample {
+            class,
+            peak_snr_db,
+            capture_device_id: device.map(str::to_string),
+        };
+        let mut samples = store.classifier_loudness_samples().unwrap();
+        samples.sort_by_key(|s| (s.class.as_str(), s.capture_device_id.clone()));
+        let confirmed = sample_event("ok").event_type;
+        let mut expected = vec![
+            sample(EventType::Hawk, Some(24.5), Some("here")),
+            sample(EventType::Hawk, Some(30.0), Some("elsewhere")),
+            sample(EventType::Hawk, None, None),
+            sample(confirmed, Some(31.25), Some("mic-device")),
+            sample(EventType::NoseBlow, Some(31.25), Some("mic-device")),
+            sample(EventType::Cough, Some(40.0), Some("phone")),
+            sample(EventType::Sniffle, Some(40.0), Some("phone")),
+        ];
+        expected.sort_by_key(|s| (s.class.as_str(), s.capture_device_id.clone()));
+        assert_eq!(samples, expected);
+
+        let positives = store.classifier_enrollments().unwrap();
+        let positives = positives.iter().filter(|e| !e.is_negative).count();
+        assert_eq!(samples.len(), positives);
     }
 
     /// Rows from before migration 12 gain no invented levels, and remain fully

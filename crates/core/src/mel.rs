@@ -25,6 +25,9 @@ pub const MEL_MAX_HZ: f32 = 7500.0;
 pub const LOG_OFFSET: f32 = 0.001;
 /// Frames per classifier patch: 0.96 s.
 pub const PATCH_FRAMES: usize = 96;
+/// Raw samples one patch covers: its last frame runs past the last frame step,
+/// so this is a little more than `PATCH_FRAMES * HOP_LEN`.
+pub const PATCH_SAMPLES: usize = FRAME_LEN + (PATCH_FRAMES - 1) * HOP_LEN;
 /// Patch hop in frames: 0.5 s (SPEC §4.1).
 pub const PATCH_HOP_FRAMES: usize = 50;
 
@@ -269,19 +272,18 @@ pub fn loudest_patch(samples: &[f32]) -> Option<MelPatch> {
 /// The raw samples behind [`loudest_patch`], so a caller can measure exactly
 /// the audio it embeds. Selecting from the returned slice again is a no-op.
 pub fn loudest_window(samples: &[f32]) -> Option<&[f32]> {
-    let patch_samples = FRAME_LEN + (PATCH_FRAMES - 1) * HOP_LEN;
-    if samples.len() < patch_samples {
+    if samples.len() < PATCH_SAMPLES {
         return None;
     }
     let stride = crate::types::SAMPLE_RATE as usize / 10;
     let best_start =
-        (0..=samples.len() - patch_samples)
+        (0..=samples.len() - PATCH_SAMPLES)
             .step_by(stride)
             .max_by(|&left, &right| {
-                rms_energy(&samples[left..left + patch_samples])
-                    .total_cmp(&rms_energy(&samples[right..right + patch_samples]))
+                rms_energy(&samples[left..left + PATCH_SAMPLES])
+                    .total_cmp(&rms_energy(&samples[right..right + PATCH_SAMPLES]))
             })?;
-    Some(&samples[best_start..best_start + patch_samples])
+    Some(&samples[best_start..best_start + PATCH_SAMPLES])
 }
 
 fn rms_energy(samples: &[f32]) -> f32 {

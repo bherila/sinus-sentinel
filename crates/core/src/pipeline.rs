@@ -21,12 +21,16 @@ use chrono::{DateTime, Utc};
 
 use crate::classify::decision::{DecisionEngine, WindowHit, WindowScores};
 use crate::classify::embed::Embedder;
+use crate::classify::loudness::{
+    self, CandidateSource, LoudnessConfig, LoudnessProfiles, LoudnessRanking,
+};
 use crate::classify::native::AudiosetMap;
 use crate::classify::proto::PrototypeMatcher;
 use crate::error::Result;
 use crate::gate::{Gate, GateDiagnostics, GateEdge, GateStartupMode};
 use crate::mel::{
     MelFrontend, MelPatch, MelScratch, FRAME_LEN, HOP_LEN, N_MEL, PATCH_FRAMES, PATCH_HOP_FRAMES,
+    PATCH_SAMPLES,
 };
 use crate::session::{
     power_to_dbfs, DetectedEvent, SessionConfig, Sessionizer, WindowLevels, WindowObservation,
@@ -39,6 +43,8 @@ pub struct PipelineConfig {
     pub gate: crate::gate::GateConfig,
     pub decision: crate::classify::decision::DecisionConfig,
     pub session: SessionConfig,
+    /// Loudness ranking of already-eligible candidates; off by default.
+    pub loudness: LoudnessConfig,
 }
 
 impl PipelineConfig {
@@ -72,6 +78,9 @@ pub struct WindowRecord {
     pub scores: Vec<(EventType, f32)>,
     /// The decided firing class, if any.
     pub hit: Option<WindowHit>,
+    /// How loudness ranked the eligible candidates. `None` when the ranker is
+    /// disabled, or when nothing fired and there was nothing to rank.
+    pub loudness: Option<LoudnessRanking>,
 }
 
 /// Result of running the pipeline over a buffer.
@@ -268,8 +277,12 @@ impl StreamState {
     ///   session summing across its windows averages each hop precisely once.
     ///   Averaging the full spans instead would double-count every interior hop.
     ///
-    /// `window_mean_dbfs` is the exception: it describes this one patch, so it
-    /// covers the whole span and is never combined across windows.
+    /// `window_peak_dbfs` and `window_mean_dbfs` are for this one patch and are
+    /// never combined across windows. They cover every sample the patch embeds,
+    /// so they also take in `tail`: the audio past `hop_end` where the patch ends
+    /// partway through a hop. It is measured from the retained raw samples, which
+    /// hold the whole patch by the time it is ready, so the result does not
+    /// depend on whether the gate has received the rest of that hop.
     ///
     /// The mean is accumulated as linear power (`10^(dB/10)`); averaging dB
     /// values directly is meaningless. Returns `None` when the span retains no
@@ -279,12 +292,14 @@ impl StreamState {
         hop_start: usize,
         hop_end: usize,
         stride: usize,
+        tail: &[f32],
     ) -> Option<WindowLevels> {
         let mut peak_dbfs = f32::NEG_INFINITY;
         let mut power_sum = 0.0f64;
         let mut mean_hops = 0u32;
-        let mut window_power = 0.0f64;
-        let mut window_hops = 0u32;
+        let hop = self.gate.config().hop_samples();
+        let mut window_energy = 0.0f64;
+        let mut window_samples = 0usize;
         let mut floor_dbfs = None;
         let mean_end = (hop_start + stride).min(hop_end);
 
@@ -298,8 +313,8 @@ impl StreamState {
             }
             peak_dbfs = peak_dbfs.max(rms_db);
             let power = 10f64.powf(rms_db as f64 / 10.0);
-            window_power += power;
-            window_hops += 1;
+            window_energy += power * hop as f64;
+            window_samples += hop;
             if k < mean_end {
                 power_sum += power;
                 mean_hops += 1;
@@ -310,13 +325,35 @@ impl StreamState {
             return None;
         }
 
+        let mut window_peak_dbfs = peak_dbfs;
+        for part in tail.chunks(hop) {
+            let rms_db = crate::gate::rms_dbfs(part);
+            window_peak_dbfs = window_peak_dbfs.max(rms_db);
+            window_energy += 10f64.powf(rms_db as f64 / 10.0) * part.len() as f64;
+            window_samples += part.len();
+        }
+
         Some(WindowLevels {
             peak_dbfs,
             power_sum,
             mean_hops,
-            window_mean_dbfs: power_to_dbfs(window_power, window_hops),
+            window_peak_dbfs,
+            window_mean_dbfs: power_to_dbfs(window_energy, window_samples),
             floor_dbfs: floor_dbfs.unwrap_or(peak_dbfs),
         })
+    }
+
+    /// The part of the patch starting at `frame_start` that lies at or beyond
+    /// absolute hop `hop_end`.
+    fn patch_tail(&self, frame_start: usize, hop_end: usize) -> Vec<f32> {
+        let from = hop_end * self.gate.config().hop_samples();
+        let to = frame_start * HOP_LEN + PATCH_SAMPLES;
+        self.raw_samples
+            .iter()
+            .skip(from - self.raw_base_sample)
+            .take(to.saturating_sub(from))
+            .copied()
+            .collect()
     }
 
     /// Drop rolling state that no later patch can reference (bounded memory for a
@@ -480,7 +517,8 @@ impl<E: Embedder> Pipeline<E> {
             let time_ms =
                 (p * PATCH_HOP_FRAMES * HOP_LEN * 1000 / crate::types::SAMPLE_RATE as usize) as i64;
             let (is_active, energy_peak) = st.patch_activity(hop_start, hop_end, preroll);
-            let levels = st.patch_levels(hop_start, hop_end, hops_per_patch_hop);
+            let tail = st.patch_tail(frame_start, hop_end);
+            let levels = st.patch_levels(hop_start, hop_end, hops_per_patch_hop, &tail);
 
             if !is_active {
                 out.windows.push(WindowRecord {
@@ -490,6 +528,7 @@ impl<E: Embedder> Pipeline<E> {
                     speech: 0.0,
                     scores: Vec::new(),
                     hit: None,
+                    loudness: None,
                 });
             } else {
                 let patch = st.assemble_patch(&self.mel, frame_start);
@@ -517,31 +556,35 @@ impl<E: Embedder> Pipeline<E> {
                 // native label (notably nose-blow-as-sneeze and sniff-as-cough),
                 // while still applying the normal threshold, energy, and speech
                 // guards to the personalized candidate.
-                let hit = proto_hit
-                    .and_then(|personalized| {
-                        let personalized_scores = WindowScores::merge(
-                            &crate::classify::native::NativeScores {
-                                speech: native.speech,
-                                ..Default::default()
-                            },
-                            &[personalized],
-                            energy_peak,
-                        );
-                        self.decision.decide(&personalized_scores)
-                    })
-                    .or(native_hit);
+                let personalized_hit = proto_hit.and_then(|personalized| {
+                    self.decision.decide(&personalized_scores(
+                        native.speech,
+                        personalized,
+                        energy_peak,
+                    ))
+                });
+                let hit = personalized_hit.or(native_hit);
                 // A reported false positive vetoes every path, native included —
                 // a negative enrolled from a bad detection must suppress the
                 // same sound even when YAMNet (not a prototype) produced the
                 // label. The veto is scoped to the class it was reported
                 // against, so recharacterizing a sound suppresses only the wrong
                 // label and leaves the corrected one free to fire.
-                let hit = hit.filter(|candidate| {
-                    !self
-                        .proto
-                        .as_ref()
-                        .is_some_and(|m| m.vetoes(&features.embedding, candidate.event_type))
+                let hit =
+                    hit.filter(|candidate| !self.vetoes(&features.embedding, candidate.event_type));
+
+                // Loudness comes last, and only when something is already going
+                // to fire: it can swap the winner for another class that passed
+                // everything above, never fire a window that would stay silent.
+                let ranking = hit.filter(|_| self.cfg.loudness.enabled).map(|baseline| {
+                    let source = if personalized_hit.is_some() {
+                        CandidateSource::Personalized
+                    } else {
+                        CandidateSource::Native
+                    };
+                    self.rank_by_loudness(source, baseline, &scores, &features.embedding, levels)
                 });
+                let hit = ranking.as_ref().map(|r| r.selected).or(hit);
 
                 let mut sorted: Vec<(EventType, f32)> =
                     scores.scores.iter().map(|(&k, &v)| (k, v)).collect();
@@ -569,6 +612,7 @@ impl<E: Embedder> Pipeline<E> {
                     speech: scores.speech,
                     scores: sorted,
                     hit,
+                    loudness: ranking,
                 });
             }
 
@@ -576,6 +620,57 @@ impl<E: Embedder> Pipeline<E> {
             st.prune((p + 1) * hops_per_patch_hop, (p + 1) * PATCH_HOP_FRAMES);
         }
         Ok(())
+    }
+
+    /// Whether a reported false positive keeps this class from firing on this
+    /// sound.
+    fn vetoes(&self, embedding: &[f32], class: EventType) -> bool {
+        self.proto
+            .as_ref()
+            .is_some_and(|matcher| matcher.vetoes(embedding, class))
+    }
+
+    /// Rank `baseline` against every other class that passed the same gates on
+    /// the same head. A personalized match outranks the native head and scores on
+    /// a different scale, so rivals never cross from one to the other.
+    fn rank_by_loudness(
+        &self,
+        source: CandidateSource,
+        baseline: WindowHit,
+        scores: &WindowScores,
+        embedding: &[f32],
+        levels: Option<WindowLevels>,
+    ) -> LoudnessRanking {
+        let mut rivals: Vec<WindowHit> = match (source, &self.proto) {
+            (CandidateSource::Personalized, Some(matcher)) => matcher
+                .qualifying_matches(embedding)
+                .into_iter()
+                .filter_map(|(class, similarity)| {
+                    let alone =
+                        personalized_scores(scores.speech, (class, similarity), scores.energy_peak);
+                    let hit = self
+                        .decision
+                        .eligible(&alone)
+                        .find(|hit| hit.event_type == class);
+                    hit
+                })
+                .collect(),
+            _ => self.decision.eligible(scores).collect(),
+        };
+        rivals.retain(|rival| !self.vetoes(embedding, rival.event_type));
+
+        let no_profiles = LoudnessProfiles::default();
+        loudness::rank(
+            &self.cfg.loudness,
+            self.proto
+                .as_ref()
+                .map_or(&no_profiles, PrototypeMatcher::loudness_profiles),
+            source,
+            // The figure profiles are learned from, over the same samples.
+            levels.map(|l| l.loudness().peak_snr_db()),
+            baseline,
+            rivals,
+        )
     }
 
     /// Convert a detected event to a persistable [`Event`] with metadata.
@@ -603,6 +698,23 @@ impl<E: Embedder> Pipeline<E> {
             rejected_at: None,
         }
     }
+}
+
+/// One personalized match as a window of its own, so it meets the same threshold,
+/// energy and speech guards without the native scores beside it.
+fn personalized_scores(
+    speech: f32,
+    personalized: (EventType, f32),
+    energy_peak: bool,
+) -> WindowScores {
+    WindowScores::merge(
+        &crate::classify::native::NativeScores {
+            speech,
+            ..Default::default()
+        },
+        &[personalized],
+        energy_peak,
+    )
 }
 
 /// Streaming front-end (SPEC §1, live capture). Owns persistent gate/sessionizer/
@@ -991,6 +1103,100 @@ mod tests {
             event.peak_dbfs.unwrap() > loudness.peak_dbfs + 10.0,
             "a louder window must follow for this test to mean anything: {event:?}"
         );
+    }
+
+    /// Reports cough, most confidently for its `winner`-th window.
+    struct WinnerAt {
+        winner: usize,
+        next: std::cell::Cell<usize>,
+    }
+
+    impl Embedder for WinnerAt {
+        fn embed(&self, _: &MelPatch, energy_peak: bool) -> Result<WindowFeatures> {
+            let n = self.next.replace(self.next.get() + 1);
+            let mut scores = vec![0.0; crate::classify::embed::AUDIOSET_CLASSES];
+            scores[AudiosetMap::default().cough] = if n == self.winner { 0.9 } else { 0.6 };
+            Ok(WindowFeatures {
+                audioset_scores: Some(scores),
+                embedding: vec![n as f32],
+                energy_peak,
+            })
+        }
+
+        fn model_version(&self) -> String {
+            "winner-at".to_string()
+        }
+    }
+
+    /// A patch ends 25 ms into a gate hop. A transient confined to that piece is
+    /// part of the embedding, so the retained levels must include it, while the
+    /// event-wide levels keep counting whole hops only.
+    #[test]
+    fn retained_levels_include_the_patchs_partial_last_hop() {
+        const WINNER: usize = 3;
+        let mut cfg = PipelineConfig::default();
+        cfg.loudness.enabled = true; // so the live SNR is reported
+        let hop = cfg.gate.hop_samples();
+        let start = WINNER * PATCH_HOP_FRAMES * HOP_LEN;
+        let end = start + PATCH_SAMPLES;
+        assert_eq!((end - start) % hop, 400, "25 ms past the last whole hop");
+
+        // Tone throughout, so every window is active and fires.
+        let mut signal = synth::sine(end, 16_000, 300.0, 0.05);
+        signal[end - 400..].fill(0.9);
+        let ends_with_patch = signal.clone();
+        signal.extend(synth::sine(16_000 * 2, 16_000, 300.0, 0.05));
+
+        let power = |samples: &[f32]| {
+            samples.iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / samples.len() as f64
+        };
+        let db = |power: f64| (10.0 * power.log10()) as f32;
+        let patch = &signal[start..end];
+        let (peak, mean) = (db(power(&patch[15_200..])), db(power(patch)));
+        let tone = db(power(&patch[..15_200]));
+        assert!(peak > tone + 20.0 && mean > tone + 5.0);
+
+        let embedder = || WinnerAt {
+            winner: WINNER,
+            next: Default::default(),
+        };
+        for signal in [ends_with_patch, signal] {
+            let result = Pipeline::new(cfg.clone(), embedder())
+                .process(&signal)
+                .unwrap();
+            let [event] = &result.events[..] else {
+                panic!("one sustained event: {:?}", result.events);
+            };
+            assert_eq!(event.embedding, [WINNER as f32]);
+            let loudness = event.embedding_loudness.unwrap();
+            assert!((loudness.peak_dbfs - peak).abs() < 0.01, "{loudness:?}");
+            assert!((loudness.mean_dbfs - mean).abs() < 0.01, "{loudness:?}");
+
+            // Event-wide: the loudest whole hop, whose level is well under the
+            // transient's own, and nothing at all of a hop that never completed.
+            let loudest_hop = signal
+                .chunks_exact(hop)
+                .map(|samples| db(power(samples)))
+                .fold(f32::NEG_INFINITY, f32::max);
+            let event_peak = event.peak_dbfs.unwrap();
+            assert!((event_peak - loudest_hop).abs() < 0.01, "{event_peak}");
+            assert!(event_peak < loudness.peak_dbfs - 2.0);
+
+            // Ranking compares the very figure a profile would be learned from.
+            let ranking = result.windows[WINNER].loudness.as_ref().unwrap();
+            assert_eq!(ranking.peak_snr_db, Some(loudness.peak_snr_db()));
+
+            // However the samples arrive, down to splitting the partial hop.
+            for chunk in [1, 399, 777, end - 200, end] {
+                let mut streaming = StreamingPipeline::new(cfg.clone(), embedder());
+                let mut events = Vec::new();
+                for samples in signal.chunks(chunk) {
+                    events.extend(streaming.push(samples).unwrap());
+                }
+                events.extend(streaming.flush().unwrap());
+                assert_eq!(events, result.events, "chunks of {chunk}");
+            }
+        }
     }
 
     /// Collecting levels changes no decision: replaying the pipeline's own hits

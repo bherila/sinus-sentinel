@@ -138,6 +138,9 @@ pub struct HopReport {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GateDiagnostics {
     pub calibrating: bool,
+    /// Whether the floor rests on audio that was heard, rather than on the
+    /// configured starting value. See [`room_floor_dbfs`](Self::room_floor_dbfs).
+    pub floor_learned: bool,
     pub short_floor_db: f32,
     pub ambient_floor_db: f32,
     pub effective_floor_db: f32,
@@ -146,11 +149,31 @@ pub struct GateDiagnostics {
 }
 
 impl GateDiagnostics {
-    /// The learned room floor, dBFS. `None` while still calibrating, when the
-    /// estimate is a configured default rather than anything heard.
+    /// The learned room floor, dBFS, or `None` while the estimate still rests on
+    /// the configured starting value. It counts as learned once either:
+    ///
+    /// - startup calibration adopted a stable room; or
+    /// - half the ambient horizon (5 s by default) has held usable audio. That is
+    ///   the evidence the robust estimator itself waits for before it acts, and
+    ///   long enough for the short-term floor to leave its starting value behind.
+    ///
+    /// The second is the only way in immediate mode, and after a calibration that
+    /// was silent, incomplete or too unstable to adopt; usable hops heard during
+    /// calibration count toward it. Digital silence never does. Once learned the
+    /// floor stays learned, including across a pause, which preserves the room.
     pub fn room_floor_dbfs(&self) -> Option<f32> {
-        (!self.calibrating).then_some(self.effective_floor_db)
+        (self.floor_learned && !self.calibrating).then_some(self.effective_floor_db)
     }
+}
+
+/// RMS level of a hop, or of any shorter run of samples, in dBFS.
+pub(crate) fn rms_dbfs(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return -120.0;
+    }
+    let sum_sq: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    let rms = (sum_sq / samples.len() as f64).sqrt();
+    20.0 * (rms + 1e-9).log10() as f32
 }
 
 /// Adaptive-noise-floor energy gate.
@@ -170,6 +193,8 @@ pub struct Gate {
     /// Once a formerly loud room is falling, stale loud observations must not
     /// promote it again until recent robust evidence has replaced that source.
     ambient_recovery_active: bool,
+    /// Reported only; no gate decision reads it.
+    floor_learned: bool,
     open: bool,
     hops_below: u32,
     alpha_rise: f32,
@@ -195,6 +220,7 @@ impl Gate {
             hops_until_ambient_refresh: 0,
             quieter_closed_hops: 0,
             ambient_recovery_active: false,
+            floor_learned: false,
             open: false,
             hops_below: 0,
             alpha_rise,
@@ -218,6 +244,7 @@ impl Gate {
     pub fn diagnostics(&self) -> GateDiagnostics {
         GateDiagnostics {
             calibrating: self.calibration_hops_remaining > 0,
+            floor_learned: self.floor_learned,
             short_floor_db: self.floor_db,
             ambient_floor_db: self.ambient_floor_db,
             effective_floor_db: self.floor_db(),
@@ -236,16 +263,6 @@ impl Gate {
         self.open = false;
         self.hops_below = 0;
         self.quieter_closed_hops = 0;
-    }
-
-    /// Compute the RMS level of a hop in dBFS.
-    fn rms_db(samples: &[f32]) -> f32 {
-        if samples.is_empty() {
-            return -120.0;
-        }
-        let sum_sq: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
-        let rms = (sum_sq / samples.len() as f64).sqrt();
-        20.0 * (rms + 1e-9).log10() as f32
     }
 
     fn valid_level(&self, rms_db: f32) -> bool {
@@ -303,6 +320,7 @@ impl Gate {
             let estimate = q25.max(self.cfg.min_calibrated_floor_dbfs);
             self.floor_db = estimate;
             self.ambient_floor_db = estimate;
+            self.floor_learned = true;
         }
     }
 
@@ -319,6 +337,7 @@ impl Gate {
 
         let minimum = (capacity / 2).max(1);
         let valid_count = self.ambient_levels.iter().flatten().count();
+        self.floor_learned |= valid_count >= minimum;
 
         if self.ambient_recovery_active {
             // Keep stale upward candidates disabled until either the full robust
@@ -363,7 +382,7 @@ impl Gate {
 
     /// Process one 50 ms hop of samples and update gate state.
     pub fn process_hop(&mut self, samples: &[f32]) -> HopReport {
-        let rms_db = Self::rms_db(samples);
+        let rms_db = rms_dbfs(samples);
         self.current_rms_db = rms_db;
 
         let calibrating = self.calibration_hops_remaining > 0;
@@ -639,6 +658,90 @@ mod tests {
         assert_eq!(cfg.calibration_hops(), 0); // finite clips detect immediately
         assert_eq!(live_config().calibration_hops(), 20); // 1 s / 50 ms
         assert_eq!(cfg.ambient_window_hops(), 200); // 10 s / 50 ms
+    }
+
+    fn feed(gate: &mut Gate, samples: &[f32]) {
+        for chunk in samples.chunks(gate.config().hop_samples()) {
+            gate.process_hop(chunk);
+        }
+    }
+
+    fn known_floor(gate: &Gate) -> Option<f32> {
+        gate.diagnostics().room_floor_dbfs()
+    }
+
+    /// Room noise at about -55 dBFS, half the ambient horizon less one hop.
+    fn almost_enough_room(cfg: &GateConfig, already_heard: usize) -> Vec<f32> {
+        let hops = cfg.ambient_window_hops() / 2 - already_heard - 1;
+        synth::white_noise_hops(hops, cfg.hop_samples(), 0.003, 5)
+    }
+
+    #[test]
+    fn stable_calibration_makes_the_room_floor_known() {
+        let cfg = live_config();
+        let mut gate = Gate::new(cfg.clone());
+        let room = synth::white_noise_hops(20, cfg.hop_samples(), 0.003, 3);
+        feed(&mut gate, &room[..19 * cfg.hop_samples()]);
+        assert_eq!(known_floor(&gate), None, "still calibrating");
+        feed(&mut gate, &room[19 * cfg.hop_samples()..]);
+        let floor = known_floor(&gate).expect("one second is enough when stable");
+        assert!((floor - -55.2).abs() < 1.0, "{floor}");
+    }
+
+    #[test]
+    fn silent_calibration_leaves_the_room_floor_unknown_until_audio_arrives() {
+        let cfg = live_config();
+        let mut gate = Gate::new(cfg.clone());
+        let hop = cfg.hop_samples();
+        // Long after calibration ended, silence is still not a room.
+        feed(&mut gate, &vec![0.0; hop * 400]);
+        assert!(!gate.diagnostics().calibrating);
+        assert_eq!(known_floor(&gate), None);
+
+        feed(&mut gate, &almost_enough_room(&cfg, 0));
+        assert_eq!(known_floor(&gate), None);
+        feed(&mut gate, &synth::white_noise_hops(1, hop, 0.003, 6));
+        let floor = known_floor(&gate).expect("the room has been heard");
+        assert!((floor - -55.2).abs() < 1.5, "{floor}");
+
+        // A pause keeps the room, and a mute afterwards does not unlearn it.
+        gate.reset_temporal();
+        assert_eq!(known_floor(&gate), Some(floor));
+        feed(&mut gate, &vec![0.0; hop * 400]);
+        assert!(known_floor(&gate).is_some());
+    }
+
+    #[test]
+    fn immediate_mode_starts_without_a_known_room_floor() {
+        let cfg = GateConfig::default();
+        let mut gate = Gate::new(cfg.clone());
+        assert_eq!(known_floor(&gate), None);
+        feed(&mut gate, &almost_enough_room(&cfg, 0));
+        assert_eq!(known_floor(&gate), None);
+        feed(
+            &mut gate,
+            &synth::white_noise_hops(1, cfg.hop_samples(), 0.003, 6),
+        );
+        assert!((known_floor(&gate).unwrap() - -55.2).abs() < 1.5);
+    }
+
+    /// A calibration too unstable to adopt keeps the default floor, so it leaves
+    /// the room unknown, but what it heard still counts as evidence.
+    #[test]
+    fn unstable_calibration_falls_back_to_the_longer_evidence() {
+        let cfg = live_config();
+        let mut gate = Gate::new(cfg.clone());
+        let hop = cfg.hop_samples();
+        let mut startup = synth::sine_hops(8, hop, cfg.sample_rate, 300.0, 0.6);
+        startup.extend(synth::white_noise_hops(12, hop, 0.003, 73));
+        feed(&mut gate, &startup);
+        assert!(!gate.diagnostics().calibrating);
+        assert_eq!(known_floor(&gate), None);
+
+        feed(&mut gate, &almost_enough_room(&cfg, 20));
+        assert_eq!(known_floor(&gate), None);
+        feed(&mut gate, &synth::white_noise_hops(1, hop, 0.003, 6));
+        assert!((known_floor(&gate).unwrap() - -55.2).abs() < 3.0);
     }
 
     #[test]

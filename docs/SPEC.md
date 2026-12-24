@@ -130,6 +130,7 @@ Stages ①–⑦ live in `crates/core` (no UI imports) so they compile unchanged
 - Transient classes (`cough`, `sneeze`, `nose_blow`, `hawk`): a single window ≥ θ_c fires.
 - Weak/short classes (`sniffle`, `snort_suck`, `throat_clearing`): require score ≥ θ_c **coincident with** a gate-energy peak, which suppresses the classic false positive of breathy speech scoring low-grade "Sniff" for minutes.
 - **Speech guard:** if the Speech score dominates the window (Speech > 0.5 and > 1.5× the candidate class), suppress everything except a very-high-confidence cough — plosives and inhales during talking are the main false-positive source.
+- **Loudness ranking (built, disabled):** how loud a sound is over the room can separate classes the model confuses. When a class has at least three positive examples captured on *this* device, its median and MAD of peak SNR (peak dBFS − adaptive floor) form a loudness profile. After the rules above, prototype matching and vetoes (§5) have settled on a winner, other candidates that passed the same rules on the same head (native, or personalized) and score within 0.15 of it compete again with an adjustment of `0.06 × (compat − 0.5)`, where `compat = exp(−z²/2)`, `z = min(|SNR − median| / max(1.4826 × MAD, 4 dB), 3)`. A class without a profile gets no adjustment. It can therefore only swap the winner for another eligible class: it never fires a silent window, revives a vetoed or below-threshold class, or changes the stored confidence scale. Every constant is a field of `LoudnessConfig`; `enabled` is false and no client turns it on. Enablement waits for a real-world corpus evaluation. When it runs, each window record (and `cli classify`) lists every candidate's base score, compatibility and adjustment, plus the decision without and with loudness.
 - When another app grabs the mic (call detected) and auto-pause is on, the gate is forced closed (§4.1 last ¶).
 
 **Stage ⑤ — sessionizer.** Consecutive same-class windows with gaps <1.5 s merge into one event: `duration_ms` = merged span, `confidence` = max window score, `burst_count` = count of distinct energy peaks inside the span (a 5-cough fit = one event, burst_count 5). Per-class cooldowns after an event closes (e.g. 10 s for `nose_blow` — one blow with re-grips is still one blow; 2 s for `cough`).
@@ -181,9 +182,15 @@ version and `capture_device_id`; `event_feedback` copies them along with the
 embedding. A guided Teach take stores the peak of its embedded window as
 `peak_dbfs` (absolute, so diagnostic only) and `peak_snr_db` over the floor in
 effect just before the take, since a sustained take can itself be adopted as the
-room. Unknown values, including every row from before these columns, stay NULL.
-Apart from a take's `peak_dbfs`, which syncs with the enrollment, they are local
-for now. No classification decision reads any of them.
+room. Both cover every sample of the embedded window, including the 25 ms it
+runs into its last 50 ms hop, which the event-wide columns do not count. The
+floor before a take is known only once startup calibration has adopted a stable
+room or, failing that, half the 10 s ambient horizon has held usable audio;
+until then `peak_snr_db` is left NULL rather than measured from the default
+floor. Unknown values, including every row from before these columns, stay NULL.
+The levels and device in `event_feedback` sync with it, and a take's `peak_dbfs`
+with the enrollment (§7); the rest is local. Only the disabled loudness ranking
+(§4.1 ④) reads them, and only rows whose `capture_device_id` is this device.
 
 **False positive vs. correction.** A false positive is a misdetection: retained
 (a health record should keep the fact that the classifier erred) but excluded

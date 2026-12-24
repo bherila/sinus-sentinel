@@ -5,6 +5,7 @@
 //! winner must clear a threshold and beat competing classes/enrolled negatives.
 //! No training loop — updates are instant.
 
+use crate::classify::loudness::LoudnessProfiles;
 use crate::types::EventType;
 
 /// A personalized class stays inactive until it has enough independent examples
@@ -83,6 +84,10 @@ pub struct PrototypeMatcher {
     /// The same margin is required over the runner-up positive class so similar
     /// nasal sounds do not get forced into an arbitrary enrolled label.
     pub negative_margin: f32,
+    /// How loud the enrolled classes usually are on this device. Carried here so
+    /// it is replaced together with the examples it was learned from; matching
+    /// itself never reads it.
+    loudness: LoudnessProfiles,
 }
 
 impl PrototypeMatcher {
@@ -136,7 +141,18 @@ impl PrototypeMatcher {
             negatives,
             sim_threshold,
             negative_margin,
+            loudness: LoudnessProfiles::default(),
         }
+    }
+
+    /// Attach the loudness profiles learned from the same enrollments.
+    pub fn with_loudness_profiles(mut self, loudness: LoudnessProfiles) -> Self {
+        self.loudness = loudness;
+        self
+    }
+
+    pub fn loudness_profiles(&self) -> &LoudnessProfiles {
+        &self.loudness
     }
 
     pub fn is_empty(&self) -> bool {
@@ -166,6 +182,18 @@ impl PrototypeMatcher {
             .collect()
     }
 
+    /// [`similarities`](Self::similarities) for the classes with enough examples
+    /// to fire ([`MIN_POSITIVE_EXAMPLES`]) — the ones a match is contested by.
+    pub fn active_similarities(&self, embedding: &[f32]) -> Vec<(EventType, f32)> {
+        let mut similarities = self.similarities(embedding);
+        similarities.retain(|(class, _)| {
+            self.prototypes.iter().any(|prototype| {
+                prototype.class == *class && prototype.examples >= MIN_POSITIVE_EXAMPLES
+            })
+        });
+        similarities
+    }
+
     /// Cosine similarity to the nearest negative that applies to `class` — an
     /// unscoped one (a plain false-positive report) or one scoped to this class
     /// (half of a correction). −1 if none applies.
@@ -183,28 +211,37 @@ impl PrototypeMatcher {
         self.nearest_negative(embedding, class) >= NEGATIVE_VETO_THRESHOLD
     }
 
+    /// Whether a class clears the similarity threshold and beats its nearest
+    /// negative by the margin.
+    fn clears_own_gates(&self, embedding: &[f32], class: EventType, similarity: f32) -> bool {
+        // Compared against negatives for *this* class only, so a correction's
+        // negative (recorded against the wrong class) cannot block the positive
+        // it was enrolled alongside.
+        let neg = self.nearest_negative(embedding, class);
+        similarity >= self.sim_threshold && similarity >= neg + self.negative_margin
+    }
+
     /// Best matching class for an embedding, applying both gates: the similarity
     /// must clear `sim_threshold` and beat both the nearest same-class negative
     /// and the runner-up positive class by `negative_margin`. Returns `None` if
     /// nothing qualifies.
     pub fn best_match(&self, embedding: &[f32]) -> Option<(EventType, f32)> {
-        let mut similarities = self.similarities(embedding);
-        similarities.retain(|(class, _)| {
-            self.prototypes.iter().any(|prototype| {
-                prototype.class == *class && prototype.examples >= MIN_POSITIVE_EXAMPLES
-            })
-        });
+        let mut similarities = self.active_similarities(embedding);
         similarities.sort_by(|a, b| b.1.total_cmp(&a.1));
         let &(class, best) = similarities.first()?;
         let runner_up = similarities.get(1).map(|(_, sim)| *sim).unwrap_or(-1.0);
-        // Compared against negatives for *this* class only, so a correction's
-        // negative (recorded against the wrong class) cannot block the positive
-        // it was enrolled alongside.
-        let neg = self.nearest_negative(embedding, class);
-        (best >= self.sim_threshold
-            && best >= neg + self.negative_margin
-            && best >= runner_up + self.negative_margin)
+        (self.clears_own_gates(embedding, class, best) && best >= runner_up + self.negative_margin)
             .then_some((class, best))
+    }
+
+    /// Every active class that clears the threshold and its own negatives, in no
+    /// particular order. Unlike [`best_match`](Self::best_match) this says
+    /// nothing about whether the leader is clear of the runner-up, so on its own
+    /// it is not grounds to fire.
+    pub fn qualifying_matches(&self, embedding: &[f32]) -> Vec<(EventType, f32)> {
+        let mut matches = self.active_similarities(embedding);
+        matches.retain(|&(class, sim)| self.clears_own_gates(embedding, class, sim));
+        matches
     }
 }
 
@@ -495,5 +532,55 @@ mod tests {
 
         assert!(matcher.is_empty());
         assert!(matcher.best_match(&emb([1.0, 0.0, 0.0, 0.0])).is_none());
+    }
+
+    #[test]
+    fn qualifying_matches_apply_every_per_class_gate() {
+        let take = |class, embedding: [f32; 4], is_negative| Enrollment {
+            class,
+            embedding: embedding.to_vec(),
+            is_negative,
+            negative_scoped: is_negative,
+        };
+        // The probe is [1, 0, 0, 0], so each class's cosine is its first entry.
+        let mut enrollments = Vec::new();
+        for _ in 0..MIN_POSITIVE_EXAMPLES {
+            enrollments.push(take(EventType::Hawk, [0.8, 0.6, 0.0, 0.0], false));
+            enrollments.push(take(
+                EventType::NoseBlow,
+                [0.7, 0.51f32.sqrt(), 0.0, 0.0],
+                false,
+            ));
+            enrollments.push(take(EventType::SnortSuck, [0.6, 0.8, 0.0, 0.0], false));
+            enrollments.push(take(
+                EventType::Sneeze,
+                [0.75, 0.0, 0.4375f32.sqrt(), 0.0],
+                false,
+            ));
+        }
+        // One short of active, however similar.
+        for _ in 1..MIN_POSITIVE_EXAMPLES {
+            enrollments.push(take(EventType::Cough, [1.0, 0.0, 0.0, 0.0], false));
+        }
+        // Scoped to sneeze and closer than its margin allows.
+        enrollments.push(take(
+            EventType::Sneeze,
+            [0.72, 0.0, 0.0, 0.4816f32.sqrt()],
+            true,
+        ));
+        let m = PrototypeMatcher::from_enrollments(&enrollments, 0.65, 0.05);
+
+        let probe = [1.0, 0.0, 0.0, 0.0];
+        let classes: Vec<_> = m.qualifying_matches(&probe).iter().map(|c| c.0).collect();
+        // SnortSuck is under the raw threshold, Sneeze too near its negative,
+        // Cough has too few examples.
+        assert_eq!(classes, [EventType::Hawk, EventType::NoseBlow]);
+        // The decision to fire at all still needs a clear leader.
+        assert_eq!(m.best_match(&probe).unwrap().0, EventType::Hawk);
+        let strict = PrototypeMatcher {
+            negative_margin: 0.2,
+            ..m
+        };
+        assert!(strict.best_match(&probe).is_none());
     }
 }
