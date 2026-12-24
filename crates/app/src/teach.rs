@@ -242,7 +242,7 @@ pub fn enroll_take<E: Embedder>(
         embedding: pipeline.embed_patch(&patch, true)?,
         peak_dbfs: peak,
         peak_snr_db: peak_snr_db(peak, room_floor_dbfs),
-        model_version: pipeline.model_version(),
+        model_version: pipeline.backbone_version(),
     };
 
     match store.near_duplicate_take(class, &take.embedding, take.peak_snr_db)? {

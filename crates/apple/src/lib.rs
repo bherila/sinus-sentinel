@@ -1029,13 +1029,14 @@ impl AppleEngine {
             })?;
         let embedder = ForeignEmbedder {
             runner: model,
-            version: version.clone(),
+            version,
         };
         let engine = MonitoringEngine::open(
             &config.database_path,
             embedder,
             MonitoringConfig::new(config.platform.source()),
         )?;
+        let model_version = engine.model_version();
         let diagnostics = engine.gate_diagnostics();
         let reader = Store::open(&config.database_path)?;
         let database_path = config.database_path.clone();
@@ -1050,7 +1051,7 @@ impl AppleEngine {
             current_rms_dbfs: AtomicU32::new(diagnostics.current_rms_db.to_bits()),
             last_heard_epoch_ms: AtomicI64::new(0),
             monitoring: AtomicBool::new(false),
-            model_version: version,
+            model_version,
             instance,
             database_path,
             #[cfg(test)]

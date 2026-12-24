@@ -212,6 +212,7 @@ cargo run -p sinus-cli -- gen-testdata testdata     # synthesize the golden WAVs
 cargo run -p sinus-cli -- classify testdata/cough.wav
 cargo run -p sinus-cli -- soak --secs 10            # long-running stability run
 cargo run -p sinus-cli -- calibrate testdata        # per-class threshold sweep
+cargo run -p sinus-cli -- evaluate clips            # what clips/<label>/*.wav log; add --no-head to compare
 
 # With the real model (requires ONNX Runtime):
 cargo run -p sinus-cli --features onnx -- \
@@ -245,7 +246,7 @@ or model file:
   sessionizer), store, sync engine; no UI deps
 - `crates/app` — UI-independent monitoring-session and history application layer
 - `crates/apple` — UniFFI boundary consumed by native Swift
-- `crates/cli` — headless harness: classify, soak, calibrate, enroll
+- `crates/cli` — headless harness: classify, soak, calibrate, evaluate, enroll
 - `apps/desktop` — tray + egui app, live capture, Teach mode, sync scheduler
 - `apps/apple` — shared macOS/iPhone SwiftUI prototype and generated bindings
 - `model/` — ONNX model artifacts (fetched, not committed)

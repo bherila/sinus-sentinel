@@ -3,6 +3,7 @@
 //! - [`embed`]: the [`Embedder`] backbone trait (ONNX YAMNet + model-free test
 //!   backbones) producing per-window features.
 //! - [`native`]: Phase A native head mapping AudioSet scores to our classes.
+//! - [`head`]: Phase B-full trained head that corrects those scores' labels.
 //! - [`proto`]: Phase B-lite few-shot [`PrototypeMatcher`].
 //! - [`takes`]: which guided Teach takes are redundant.
 //! - [`decision`]: stage-④ [`DecisionEngine`] (thresholds, weak-class coincidence,
@@ -13,6 +14,7 @@
 
 pub mod decision;
 pub mod embed;
+pub mod head;
 pub mod loudness;
 pub mod native;
 pub mod proto;

@@ -6,9 +6,10 @@
 //! - `soak [--secs N]` — quiet-room CPU soak: the complete streaming pipeline
 //!   over N s of silence must remain gate-only (SPEC §9).
 //! - `calibrate <dir>` — derive per-class thresholds from a labeled corpus.
+//! - `evaluate <dir>` — what the detector makes of a folder of labeled clips.
 //! - `gen-testdata <dir>` — write the synthetic golden corpus (clearly synthetic).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -65,6 +66,7 @@ fn main() -> ExitCode {
         Some("keyring-set") => cmd_keyring_set(rest),
         Some("soak") => cmd_soak(rest),
         Some("calibrate") => cmd_calibrate(rest),
+        Some("evaluate") => cmd_evaluate(rest),
         Some("gen-testdata") => cmd_gen_testdata(rest),
         Some("--help") | Some("-h") | Some("help") | None => {
             print_usage();
@@ -92,6 +94,7 @@ fn print_usage() {
          sinus-cli keyring-set  # reads the token from stdin\n  \
          sinus-cli soak [--secs N]\n  \
          sinus-cli calibrate <dir>\n  \
+         sinus-cli evaluate <dir> [--model <yamnet.onnx>] [--no-head]  # <dir>/<label>/*.wav\n  \
          sinus-cli gen-testdata <dir>\n",
         sinus_core::CORE_VERSION
     );
@@ -499,6 +502,110 @@ fn cmd_calibrate(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Run every `<dir>/<label>/*.wav` and print, per label, the share of clips that
+/// logged each event type (one clip can log several) or nothing, and how many
+/// events a clip logs. The labels are whatever the folders are called, so sounds
+/// that should stay silent get rows of their own.
+///
+/// Any corpus works; none is committed (issue #4). Clips the head was trained on
+/// or its constants were chosen on say nothing about its accuracy.
+fn cmd_evaluate(args: &[String]) -> Result<(), String> {
+    const USAGE: &str = "usage: evaluate <dir> [--model <yamnet.onnx>] [--no-head]";
+    let dir = PathBuf::from(args.first().ok_or(USAGE)?);
+    let mut model_path: Option<PathBuf> = None;
+    let mut with_head = true;
+    let mut rest = args[1..].iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--model" => model_path = Some(rest.next().ok_or("--model needs a path")?.into()),
+            "--no-head" => with_head = false,
+            other => return Err(format!("unexpected arg: {other}")),
+        }
+    }
+    let mut pipeline = build_pipeline(model_path.as_deref(), None)?;
+    if !with_head {
+        pipeline = pipeline.without_head();
+    }
+
+    println!("model {}", pipeline.model_version());
+    print!("{:<18}{:>6}", "label", "clips");
+    for class in EventType::ALL {
+        print!("{:>17}", class.as_str());
+    }
+    println!("{:>9}{:>13}", "nothing", "events/clip");
+    for folder in sorted_entries(&dir)? {
+        if !folder.is_dir() {
+            continue;
+        }
+        let tally = tally_folder(&pipeline, &folder)?;
+        if tally.clips == 0 {
+            continue;
+        }
+        let clips = tally.clips as f64;
+        let share = |n: usize| format!("{:.0}%", 100.0 * n as f64 / clips);
+        let label = folder.file_name().unwrap_or_default().to_string_lossy();
+        print!("{label:<18}{:>6}", tally.clips);
+        for class in EventType::ALL {
+            print!("{:>17}", share(tally.fired(class)));
+        }
+        let per_clip = tally.events as f64 / clips;
+        println!("{:>9}{per_clip:>13.2}", share(tally.silent));
+    }
+    Ok(())
+}
+
+/// What the detector logged for the clips under one label.
+#[derive(Default)]
+struct Tally {
+    clips: usize,
+    events: usize,
+    silent: usize,
+    /// Clips that logged each event type.
+    fired: BTreeMap<&'static str, usize>,
+}
+
+impl Tally {
+    fn fired(&self, class: EventType) -> usize {
+        self.fired.get(class.as_str()).copied().unwrap_or(0)
+    }
+}
+
+fn tally_folder(pipeline: &Pipeline<CliEmbedder>, folder: &Path) -> Result<Tally, String> {
+    // A clip may start or end on its sound; the app always hears the room too.
+    let room = |seed| synth::white_noise(sinus_core::types::SAMPLE_RATE as usize * 2, 0.0006, seed);
+    let mut tally = Tally::default();
+    for clip in sorted_entries(folder)? {
+        if clip.extension().is_none_or(|e| e != "wav") {
+            continue;
+        }
+        let samples = [room(1), read_wav(&clip)?, room(2)].concat();
+        let events = pipeline
+            .process(&samples)
+            .map_err(|e| e.to_string())?
+            .events;
+        let classes: BTreeSet<_> = events.iter().map(|e| e.event_type.as_str()).collect();
+        tally.clips += 1;
+        tally.events += events.len();
+        tally.silent += usize::from(classes.is_empty());
+        for class in classes {
+            *tally.fired.entry(class).or_default() += 1;
+        }
+    }
+    Ok(tally)
+}
+
+fn sorted_entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut paths = std::fs::read_dir(dir)
+        .and_then(|entries| {
+            entries
+                .map(|entry| Ok(entry?.path()))
+                .collect::<std::io::Result<Vec<_>>>()
+        })
+        .map_err(|e| format!("read {dir:?}: {e}"))?;
+    paths.sort();
+    Ok(paths)
+}
+
 fn cmd_gen_testdata(args: &[String]) -> Result<(), String> {
     let dir = PathBuf::from(args.first().ok_or("usage: gen-testdata <dir>")?);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -573,6 +680,26 @@ mod tests {
             Some(EventType::NoseBlow)
         );
         assert_eq!(label_from_filename(Path::new("random.wav")), None);
+    }
+
+    #[test]
+    fn evaluate_tallies_what_each_clip_logged() {
+        let dir = std::env::temp_dir().join(format!("sinus-evaluate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        generate_corpus(&dir).unwrap();
+        std::fs::write(dir.join("notes.txt"), "not a clip").unwrap();
+        let pipeline = build_pipeline(None, None).unwrap();
+        let tally = tally_folder(&pipeline, &dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Four tones, two quiet clips, and a noise burst the backbone also names.
+        let tally = tally.unwrap();
+        assert_eq!((tally.clips, tally.silent), (7, 2));
+        assert_eq!(tally.fired(EventType::Cough), 1);
+        assert_eq!(tally.fired(EventType::ThroatClearing), 1);
+        assert_eq!(tally.fired(EventType::Hawk), 0);
+        assert!(tally.events >= 5);
+        assert!(tally_folder(&pipeline, &dir).is_err(), "the folder is gone");
     }
 
     #[test]
