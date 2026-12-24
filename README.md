@@ -260,7 +260,7 @@ sleep until an event or real deadline rather than polling.
 
 ## Status
 
-Alpha (`v0.4.0-alpha`). Core pipeline complete and tested end-to-end; desktop
+Alpha (`v0.5.0-alpha`). Core pipeline complete and tested end-to-end; desktop
 shell with live capture, Teach mode, false-positive training, sync, and releases
 working. The macOS SwiftUI client is at feature parity with the tray app, and the
 iPhone shell reaches the same features through a tab bar — but it has only ever
