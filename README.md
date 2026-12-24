@@ -9,8 +9,8 @@ a personal health record (PHR) backend.
 **No raw audio is ever persisted or transmitted.** Classification runs locally
 (YAMNet ONNX + few-shot prototype matching); what leaves the device is event
 metadata (type, timestamp, duration, confidence, burst count, loudness) and —
-only once you connect a PHR — the derived embeddings behind Teach mode, so your
-personalized detector follows you between machines. Embeddings are opaque float
+only once you connect a PHR — the derived embeddings behind Teach mode and your
+feedback on events, so your personalized detector follows you between machines. Embeddings are opaque float
 vectors from which audio cannot be reconstructed, and they never leave the device
 in offline modes. Offline-first, with a strict mode that is structurally
 incapable of network I/O.
@@ -111,12 +111,17 @@ A flush syncs, in order:
 |---|---|
 | Events, idempotent batches of ≤500 | `respiratory-events/batch` |
 | Tombstones | `respiratory-events/batch` (DELETE) |
-| False-positive / correction flags | `respiratory-events/flag-batch` |
+| Feedback on events, one document each, batches of ≤100 | `sinus-event-feedback/batch` |
+| False-positive / correction flags, for a PHR without the row above | `respiratory-events/flag-batch` |
+| Feedback given on your other devices | `sinus-event-feedback` |
 | Sensitivity + quiet hours, last-write-wins | `sinus-settings` |
 | Teach-mode enrollments, batches of ≤100 | `sinus-enrollments/batch` |
 
-A PHR that predates the settings/enrollment endpoints answers 404; those steps
-are skipped rather than failing the flush, so events keep uploading.
+If two devices give feedback on the same event, the later one stands on both.
+
+A PHR that predates the feedback/settings/enrollment endpoints answers 404; those
+steps are skipped rather than failing the flush, so events keep uploading. Feedback
+then stays on the device, except for the flags, until the PHR is updated.
 
 Three sync modes (tray menu): **auto-batch** (flushes on a pending-count
 threshold, a timer, or quit), **offline-first** (metered-friendly: a longer
@@ -171,8 +176,8 @@ I/O path exists at all.
 
 SQLite in WAL mode; events survive kill/relaunch. Detection embeddings kept so a
 recent event can be reported or recharacterized are local-only and pruned after
-30 days — distinct from Teach-mode enrollments, which do sync when a PHR is
-connected.
+30 days. Giving feedback on an event keeps its embedding, which then syncs like a
+Teach-mode enrollment when a PHR is connected.
 
 ## CLI
 
