@@ -1157,9 +1157,9 @@ impl SinusApp {
         ui.label("macOS: Sinus Sentinel stays in the menu bar without a Dock icon. Closing this window hides it; use the menu-bar icon to reopen or quit.");
         ui.label(format!("device id: {}", self.device_id));
         ui.label(
-            "Privacy: never audio. Event metadata is stored and synced; Teach-mode \
-             embeddings sync too when a PHR is connected, so your training follows you \
-             between machines. Embeddings are opaque vectors — audio cannot be \
+            "Privacy: never audio. Event metadata is stored and synced; the embeddings \
+             of Teach-mode takes and of events you gave feedback on sync too when a PHR \
+             is connected, so your training follows you between machines. Embeddings are opaque vectors — audio cannot be \
              reconstructed from them.",
         );
     }

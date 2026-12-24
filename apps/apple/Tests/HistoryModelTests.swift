@@ -50,9 +50,7 @@ func testHistoryModel() {
         expect(engine.historyCallCount == 1, "eventChanged=true refreshes")
     }
 
-    // onSyncRequired fires only when the result says a sync is required —
-    // including the device-local confirm case (embedding scored locally, no
-    // change the PHR needs to hear about).
+    // onSyncRequired fires only when the result says a sync is required.
     do {
         let engine = MockHistoryEngine()
         let model = HistoryModel()

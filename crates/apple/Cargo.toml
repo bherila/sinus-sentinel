@@ -15,4 +15,5 @@ thiserror.workspace = true
 uniffi.workspace = true
 
 [dev-dependencies]
+tiny_http.workspace = true
 uuid.workspace = true

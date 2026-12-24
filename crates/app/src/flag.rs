@@ -40,7 +40,8 @@ pub struct FeedbackOutcome {
     pub event_changed: bool,
     /// The virtual enrollment view changed and a live matcher must reload.
     pub classifier_changed: bool,
-    /// Durable work for this event remains on a currently supported sync path.
+    /// Something about this event still has to reach the PHR. Says nothing about when:
+    /// in offline-strict it stays queued.
     pub sync_required: bool,
     pub training_effect: TrainingEffect,
     /// Present for feedback whose desired classifier effect has a positive class.
@@ -158,8 +159,8 @@ pub fn recharacterize(
 
 /// Undo confirmation, correction, or a false-positive report.
 ///
-/// The canonical `none` document is retained so #21 can later propagate a
-/// clearing state to other devices. Guided Teach rows are never part of this
+/// The canonical `none` document is retained so that clearing propagates to other
+/// devices. Guided Teach rows are never part of this
 /// event-owned mutation.
 pub fn clear_flag(store: &Store, event_uuid: &str) -> Result<FeedbackOutcome> {
     apply_feedback(store, event_uuid, EventFeedbackState::None, None)
@@ -191,7 +192,7 @@ const GUIDED_TAKE_PREFIX: &str = "guided:";
 /// Rust-owned fact.
 ///
 /// `None` means `group_id` names neither a live guided take nor a known
-/// event — a stale Training list, or a row removed between render and tap —
+/// event, on this device or another — a stale Training list, or a row removed between render and tap —
 /// so the caller can report a distinguishable "gone" rather than a generic
 /// failure.
 pub fn remove_training_group(store: &Store, group_id: &str) -> Result<Option<BulkFeedbackOutcome>> {
@@ -201,7 +202,8 @@ pub fn remove_training_group(store: &Store, group_id: &str) -> Result<Option<Bul
             Err(_) => Ok(None),
         },
         None => {
-            if store.get_event(group_id)?.is_none() {
+            // Feedback on another device's event has a document here but no event.
+            if store.get_event(group_id)?.is_none() && store.event_feedback(group_id)?.is_none() {
                 return Ok(None);
             }
             let outcome = clear_flag(store, group_id)?;
@@ -425,19 +427,19 @@ mod tests {
     }
 
     #[test]
-    fn confirmation_is_device_local_until_canonical_sync_exists() {
+    fn confirmation_is_sync_work_even_without_a_legacy_flag() {
         let store = Store::open_in_memory().unwrap();
         let event = stored_event(&store, EventType::Cough, true);
 
         let outcome = confirm_event(&store, &event.uuid).unwrap();
-        assert_flags(outcome, true, true, false, TrainingEffect::Applied);
+        assert_flags(outcome, true, true, true, TrainingEffect::Applied);
         assert_eq!(outcome.progress.unwrap().class, EventType::Cough);
         let stored = store.get_event(&event.uuid).unwrap().unwrap();
         assert!(stored.false_positive_at.is_none());
         assert!(stored.corrected_to.is_none());
 
         let repeated = confirm_event(&store, &event.uuid).unwrap();
-        assert_flags(repeated, false, false, false, TrainingEffect::Unchanged);
+        assert_flags(repeated, false, false, true, TrainingEffect::Unchanged);
         assert_eq!(store.classifier_enrollments().unwrap().len(), 1);
     }
 
@@ -547,6 +549,29 @@ mod tests {
         assert!(outcome.classifier_changed);
         assert!(!outcome.sync_required, "the take was never synced");
         assert!(store.enrollments().unwrap().is_empty());
+    }
+
+    #[test]
+    fn remove_training_group_reaches_feedback_on_another_devices_event() {
+        let store = Store::open_in_memory().unwrap();
+        let document = {
+            let other = Store::open_in_memory().unwrap();
+            let event = stored_event(&other, EventType::Cough, true);
+            confirm_event(&other, &event.uuid).unwrap();
+            other.event_feedback(&event.uuid).unwrap().unwrap()
+        };
+        store
+            .reconcile_feedback(std::slice::from_ref(&document), None)
+            .unwrap();
+        let groups = store.training_groups().unwrap();
+        assert_eq!(groups[0].group_id, document.event_uuid);
+
+        let outcome = remove_training_group(&store, &groups[0].group_id)
+            .unwrap()
+            .expect("the document alone is enough to find the group");
+        assert_eq!(outcome.groups_changed, 1);
+        assert!(outcome.classifier_changed && outcome.sync_required);
+        assert!(store.training_groups().unwrap().is_empty());
     }
 
     #[test]

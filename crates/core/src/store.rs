@@ -15,6 +15,14 @@ use crate::types::{
     WindowLoudness,
 };
 
+mod feedback;
+
+pub use feedback::{FeedbackHold, FeedbackReconciliation};
+
+/// The migration that makes feedback syncable. Named because it also rewrites
+/// timestamps, which SQL cannot do.
+const FEEDBACK_SYNC_MIGRATION: i64 = 13;
+
 /// "Now", truncated to whole seconds.
 ///
 /// The PHR stores timestamps as MySQL `DATETIME` (second precision) and echoes
@@ -183,7 +191,7 @@ pub enum EventFeedbackState {
 }
 
 impl EventFeedbackState {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
             Self::Confirmed => "confirmed",
@@ -192,7 +200,7 @@ impl EventFeedbackState {
         }
     }
 
-    fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
             "none" => Some(Self::None),
             "confirmed" => Some(Self::Confirmed),
@@ -203,11 +211,13 @@ impl EventFeedbackState {
     }
 }
 
-/// A locally-authoritative event-feedback document. The retained embedding is
-/// deliberately local-only until the dedicated feedback sync added by #21.
+/// The canonical feedback document of one event. The event may belong to another of
+/// the user's devices, in which case only its feedback is known here.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EventFeedback {
     pub event_uuid: String,
+    /// What the detector called the event.
+    pub original_class: EventType,
     pub state: EventFeedbackState,
     pub target_class: Option<EventType>,
     pub embedding: Option<Vec<f32>>,
@@ -273,6 +283,10 @@ pub struct TrainingGroup {
     pub model_version: Option<String>,
     pub synced: bool,
 }
+
+/// A flag change the PHR has not confirmed.
+const FLAG_PENDING: &str = "events.flag_updated_at IS NOT NULL
+    AND (events.flag_synced_at IS NULL OR events.flag_synced_at < events.flag_updated_at)";
 
 struct FeedbackEventRow {
     original_class: String,
@@ -613,6 +627,59 @@ impl Store {
                  ALTER TABLE enrollment_examples ADD COLUMN capture_device_id TEXT NULL;",
             ),
             (
+                // Feedback becomes syncable, so a device also holds documents for
+                // events other devices recorded and it never will. The foreign key
+                // has to go, which in SQLite means rebuilding the table: a trigger
+                // takes over its cascade, and `original_class` what the matcher read
+                // from `events`. The join can drop nothing, as the key being removed
+                // made every document have its event.
+                FEEDBACK_SYNC_MIGRATION,
+                "CREATE TABLE event_feedback_rebuilt (
+                    event_uuid          TEXT PRIMARY KEY,
+                    original_class      TEXT NOT NULL,
+                    state               TEXT NOT NULL
+                                        CHECK (state IN ('none','confirmed','corrected','false_positive')),
+                    target_class        TEXT NULL,
+                    embedding           BLOB NULL,
+                    embedding_dim       INTEGER NULL,
+                    model_version       TEXT NULL,
+                    peak_dbfs           REAL NULL,
+                    mean_dbfs           REAL NULL,
+                    noise_floor_dbfs    REAL NULL,
+                    capture_device_id   TEXT NULL,
+                    actor_device_id     TEXT NOT NULL,
+                    feedback_updated_at TEXT NOT NULL,
+                    synced_at           TEXT NULL,
+                    server_revision     INTEGER NOT NULL DEFAULT 0,
+                    sync_hold           TEXT NULL
+                                        CHECK (sync_hold IN ('event_missing','clock_skew','rejected','unsupported')),
+                    sync_retry_at       TEXT NULL,
+                    CHECK ((state = 'corrected' AND target_class IS NOT NULL)
+                        OR (state != 'corrected' AND target_class IS NULL)),
+                    CHECK ((embedding IS NULL AND embedding_dim IS NULL)
+                        OR (embedding IS NOT NULL AND embedding_dim > 0
+                            AND length(embedding) = embedding_dim * 4))
+                );
+                INSERT INTO event_feedback_rebuilt
+                    (event_uuid, original_class, state, target_class, embedding,
+                     embedding_dim, model_version, peak_dbfs, mean_dbfs, noise_floor_dbfs,
+                     capture_device_id, actor_device_id, feedback_updated_at, synced_at,
+                     server_revision)
+                SELECT f.event_uuid, e.event_type, f.state, f.target_class, f.embedding,
+                       f.embedding_dim, f.model_version, f.peak_dbfs, f.mean_dbfs,
+                       f.noise_floor_dbfs, f.capture_device_id, f.actor_device_id,
+                       f.feedback_updated_at, f.synced_at, f.server_revision
+                  FROM event_feedback f
+                  JOIN events e ON e.uuid = f.event_uuid
+                 ORDER BY e.rowid;
+                DROP TABLE event_feedback;
+                ALTER TABLE event_feedback_rebuilt RENAME TO event_feedback;
+                CREATE INDEX idx_event_feedback_state ON event_feedback (state);
+                CREATE TRIGGER event_feedback_goes_with_its_event
+                 AFTER DELETE ON events
+                 BEGIN DELETE FROM event_feedback WHERE event_uuid = OLD.uuid; END;",
+            ),
+            (
                 // How contested each decision was, from the window that supplied
                 // its confidence. `win_source` is set whenever the rest was
                 // measured, so NULL there marks an event from before this.
@@ -645,6 +712,9 @@ impl Store {
             }
 
             tx.execute_batch(sql)?;
+            if *version == FEEDBACK_SYNC_MIGRATION {
+                feedback::canonicalize_stamps(&tx)?;
+            }
             tx.execute(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
                 params![version, Utc::now().to_rfc3339()],
@@ -826,6 +896,12 @@ impl Store {
                 "UPDATE events SET uploaded_at = ?2 WHERE uuid = ?1",
                 params![uuid, ts],
             )?;
+            // Feedback the PHR refused for want of this event can go now.
+            self.conn.execute(
+                "UPDATE event_feedback SET sync_hold = NULL, sync_retry_at = NULL
+                  WHERE event_uuid = ?1 AND sync_hold = 'event_missing'",
+                params![uuid],
+            )?;
         }
         Ok(())
     }
@@ -900,11 +976,20 @@ impl Store {
                 format!("unknown event feedback state {state_text:?}").into(),
             )
         })?;
+        let original_text: String = row.get("original_class")?;
+        let original_class = EventType::parse(&original_text).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                1,
+                rusqlite::types::Type::Text,
+                format!("unknown event class {original_text:?}").into(),
+            )
+        })?;
         let target_text: Option<String> = row.get("target_class")?;
         let embedding_blob: Option<Vec<u8>> = row.get("embedding")?;
         let embedding_dim: Option<i64> = row.get("embedding_dim")?;
         Ok(EventFeedback {
             event_uuid: row.get("event_uuid")?,
+            original_class,
             state,
             target_class: target_text.as_deref().and_then(EventType::parse),
             embedding: embedding_blob.as_deref().map(blob_to_f32),
@@ -924,11 +1009,7 @@ impl Store {
     fn event_feedback_from(conn: &Connection, event_uuid: &str) -> Result<Option<EventFeedback>> {
         Ok(conn
             .query_row(
-                "SELECT event_uuid, state, target_class, embedding, embedding_dim,
-                        model_version, peak_dbfs, mean_dbfs, noise_floor_dbfs,
-                        capture_device_id, actor_device_id, feedback_updated_at,
-                        synced_at, server_revision
-                   FROM event_feedback WHERE event_uuid = ?1",
+                "SELECT * FROM event_feedback WHERE event_uuid = ?1",
                 params![event_uuid],
                 Self::row_to_event_feedback,
             )
@@ -985,8 +1066,20 @@ impl Store {
                 },
             )
             .optional()?;
-        let Some(event) = event else {
-            return Err(Error::Config(format!("no such event: {event_uuid}")));
+        let previous = Self::event_feedback_from(&tx, event_uuid)?;
+        // Another device's event is known here only by its feedback, and has no flags
+        // of its own to keep in step.
+        let is_foreign = event.is_none();
+        let event = match (event, &previous) {
+            (Some(event), _) => event,
+            (None, Some(feedback)) => FeedbackEventRow {
+                original_class: feedback.original_class.as_str().to_string(),
+                false_positive_at: None,
+                corrected_to: None,
+                model_version: feedback.model_version.clone().unwrap_or_default(),
+                device_id: feedback.capture_device_id.clone().unwrap_or_default(),
+            },
+            (None, None) => return Err(Error::Config(format!("no such event: {event_uuid}"))),
         };
         let original_class = EventType::parse(&event.original_class)
             .ok_or_else(|| Error::Config(format!("event {event_uuid} has invalid class")))?;
@@ -997,8 +1090,6 @@ impl Store {
                 "correcting to the original class must be represented as none".to_string(),
             ));
         }
-
-        let previous = Self::event_feedback_from(&tx, event_uuid)?;
 
         // Lookup order is contractual: the still-retained event embedding wins,
         // then the canonical document, then a legacy source-derived row.
@@ -1057,7 +1148,7 @@ impl Store {
                 .and_then(|feedback| feedback.capture_device_id.clone());
             (version, [None; 3], device)
         };
-        let capture_device_id = capture_device_id.unwrap_or(event.device_id);
+        let capture_device_id = capture_device_id.or((!is_foreign).then_some(event.device_id));
 
         let canonical_changed = previous.as_ref().is_none_or(|feedback| {
             feedback.state != input.desired_state || feedback.target_class != input.target_class
@@ -1071,7 +1162,7 @@ impl Store {
             EventFeedbackState::Corrected => (false, input.target_class),
             EventFeedbackState::None | EventFeedbackState::Confirmed => (false, None),
         };
-        let legacy_changed = previous_projection != desired_projection;
+        let legacy_changed = !is_foreign && previous_projection != desired_projection;
         let embedding_changed = previous.as_ref().is_some_and(|feedback| {
             feedback.embedding.as_deref().map(f32_to_blob) != embedding_blob
         });
@@ -1082,15 +1173,16 @@ impl Store {
         let now = flag_stamp();
 
         if should_write_document && document_changed {
+            let feedback_updated_at = feedback::next_stamp(&tx, event_uuid)?;
             tx.execute(
                 "INSERT INTO event_feedback
                     (event_uuid, state, target_class, embedding, embedding_dim,
                      model_version, peak_dbfs, mean_dbfs, noise_floor_dbfs,
                      capture_device_id, actor_device_id, feedback_updated_at,
-                     synced_at, server_revision)
+                     synced_at, server_revision, original_class)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,NULL,
                          COALESCE((SELECT server_revision FROM event_feedback
-                                   WHERE event_uuid = ?1), 0))
+                                   WHERE event_uuid = ?1), 0), ?13)
                  ON CONFLICT(event_uuid) DO UPDATE SET
                     state = excluded.state,
                     target_class = excluded.target_class,
@@ -1103,7 +1195,9 @@ impl Store {
                     capture_device_id = excluded.capture_device_id,
                     actor_device_id = excluded.actor_device_id,
                     feedback_updated_at = excluded.feedback_updated_at,
-                    synced_at = NULL",
+                    synced_at = NULL,
+                    sync_hold = NULL,
+                    sync_retry_at = NULL",
                 params![
                     event_uuid,
                     input.desired_state.as_str(),
@@ -1116,7 +1210,8 @@ impl Store {
                     levels[2],
                     capture_device_id,
                     input.actor_device_id,
-                    now,
+                    feedback_updated_at,
+                    original_class.as_str(),
                 ],
             )?;
         }
@@ -1169,15 +1264,17 @@ impl Store {
         } else {
             None
         };
-        let old_effect = previous.as_ref().map_or_else(Vec::new, |feedback| {
-            feedback_classifier_effect(feedback, original_class)
-        });
-        let new_effect = current.as_ref().map_or_else(Vec::new, |feedback| {
-            feedback_classifier_effect(feedback, original_class)
-        });
+        let old_effect = previous
+            .as_ref()
+            .map_or_else(Vec::new, feedback_classifier_effect);
+        let new_effect = current
+            .as_ref()
+            .map_or_else(Vec::new, feedback_classifier_effect);
         let classifier_changed = old_effect != new_effect;
         let sync_required: bool = tx.query_row(
             "SELECT EXISTS(
+                SELECT 1 FROM event_feedback WHERE event_uuid = ?1 AND synced_at IS NULL
+                UNION ALL
                 SELECT 1 FROM events
                  WHERE uuid = ?1 AND flag_updated_at IS NOT NULL
                    AND (flag_synced_at IS NULL OR flag_synced_at < flag_updated_at)
@@ -1230,16 +1327,22 @@ impl Store {
         )?;
         let now = flag_stamp();
         if groups_changed > 0 {
-            tx.execute(
-                "UPDATE event_feedback
-                    SET state = 'none', target_class = NULL,
-                        actor_device_id = ?1, feedback_updated_at = ?2,
-                        synced_at = NULL
-                  WHERE state != 'none'",
-                params![actor_device_id, now],
-            )?;
+            let active = tx
+                .prepare("SELECT event_uuid FROM event_feedback WHERE state != 'none'")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            for uuid in active {
+                tx.execute(
+                    "UPDATE event_feedback
+                        SET state = 'none', target_class = NULL,
+                            actor_device_id = ?2, feedback_updated_at = ?3,
+                            synced_at = NULL, sync_hold = NULL, sync_retry_at = NULL
+                      WHERE event_uuid = ?1",
+                    params![uuid, actor_device_id, feedback::next_stamp(&tx, &uuid)?],
+                )?;
+            }
             // Only an actual legacy projection change is durable work for the
-            // pre-#21 flag endpoint. Confirmation has no legacy representation.
+            // legacy flag endpoint. Confirmation has no legacy representation.
             tx.execute(
                 "UPDATE events
                     SET false_positive_at = NULL, corrected_to = NULL,
@@ -1262,6 +1365,8 @@ impl Store {
         )?;
         let sync_required: bool = tx.query_row(
             "SELECT EXISTS(
+                SELECT 1 FROM event_feedback WHERE synced_at IS NULL
+                UNION ALL
                 SELECT 1 FROM events
                  WHERE flag_updated_at IS NOT NULL
                    AND (flag_synced_at IS NULL OR flag_synced_at < flag_updated_at)
@@ -1283,12 +1388,15 @@ impl Store {
 
     /// Flags whose current state has not reached the server yet.
     pub fn pending_flags(&self, limit: usize) -> Result<Vec<PendingFlag>> {
-        let mut stmt = self.conn.prepare(
+        self.pending_flags_where("TRUE", limit)
+    }
+
+    fn pending_flags_where(&self, condition: &str, limit: usize) -> Result<Vec<PendingFlag>> {
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT uuid, false_positive_at, corrected_to, flag_updated_at FROM events
-             WHERE flag_updated_at IS NOT NULL
-               AND (flag_synced_at IS NULL OR flag_synced_at < flag_updated_at)
-             ORDER BY flag_updated_at ASC LIMIT ?1",
-        )?;
+             WHERE {FLAG_PENDING} AND {condition}
+             ORDER BY flag_updated_at ASC LIMIT ?1"
+        ))?;
         let rows = stmt.query_map(params![limit as i64], |row| {
             let corrected: Option<String> = row.get("corrected_to")?;
             let false_positive: Option<String> = row.get("false_positive_at")?;
@@ -1366,8 +1474,8 @@ impl Store {
     }
 
     /// The newest events plus their current PHR sync status. An event is only
-    /// current when its initial upload completed and, if it was subsequently
-    /// flagged or recharacterized, that latest mutation completed too.
+    /// current when its initial upload completed and, if the user gave feedback on
+    /// it, the PHR has that too, or has no endpoint that could take it.
     pub fn recent_events_with_sync_status_limited(
         &self,
         from: DateTime<Utc>,
@@ -1410,6 +1518,11 @@ impl Store {
                         events.flag_updated_at IS NULL
                         OR (events.flag_synced_at IS NOT NULL
                             AND events.flag_synced_at >= events.flag_updated_at)
+                    )
+                    AND (
+                        event_feedback.event_uuid IS NULL
+                        OR event_feedback.synced_at IS NOT NULL
+                        OR COALESCE(event_feedback.sync_hold, '') = 'unsupported'
                     ) AS sync_current,
                     COALESCE(event_feedback.state, 'none') = 'confirmed' AS confirmed
              FROM events
@@ -1484,13 +1597,10 @@ impl Store {
                     r.get(0)
                 })?;
 
-        let flags: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM events
-             WHERE flag_updated_at IS NOT NULL
-               AND (flag_synced_at IS NULL OR flag_synced_at < flag_updated_at)",
-            [],
-            |r| r.get(0),
-        )?;
+        // Only what a flush could send now. A document held back, or one whose event
+        // is not in the PHR, would otherwise keep the scheduler flushing for nothing.
+        let feedback = self.due_feedback_count()?;
+        let flags = self.pending_legacy_flag_count()?;
 
         // A take of a class this build does not know never uploads
         // (`pending_enrollments` skips it), so counting it would keep the
@@ -1517,7 +1627,7 @@ impl Store {
             |r| r.get(0),
         )?;
 
-        Ok(events + tombstones + flags + enrollments + settings)
+        Ok(events + tombstones + feedback + flags + enrollments + settings)
     }
 
     /// Count of events that count: not deleted, not a reported misdetection.
@@ -1908,20 +2018,18 @@ impl Store {
                 UNION ALL
                 SELECT CASE feedback.state
                            WHEN 'corrected' THEN feedback.target_class
-                           ELSE events.event_type
+                           ELSE feedback.original_class
                        END,
                        feedback.embedding, 0, 0,
-                       1000000000000 + events.rowid * 2
+                       1000000000000 + feedback.rowid * 2
                   FROM event_feedback feedback
-                  JOIN events ON events.uuid = feedback.event_uuid
                  WHERE feedback.embedding IS NOT NULL
                    AND feedback.state IN ('confirmed', 'corrected')
                 UNION ALL
-                SELECT events.event_type, feedback.embedding, 1,
+                SELECT feedback.original_class, feedback.embedding, 1,
                        CASE feedback.state WHEN 'corrected' THEN 1 ELSE 0 END,
-                       1000000000001 + events.rowid * 2
+                       1000000000001 + feedback.rowid * 2
                   FROM event_feedback feedback
-                  JOIN events ON events.uuid = feedback.event_uuid
                  WHERE feedback.embedding IS NOT NULL
                    AND feedback.state IN ('corrected', 'false_positive')
              ) ORDER BY ordering",
@@ -1950,9 +2058,10 @@ impl Store {
     }
 
     /// Loudness of every positive in [`classifier_enrollments`], from the exact
-    /// window that was embedded. Levels and device are `None` where they were
-    /// never recorded, as for examples pulled from another machine: unknown is
-    /// left to the reader to reject, never presumed to be this device.
+    /// window that was embedded. Includes feedback on events another device
+    /// recorded. Levels and device are `None` where they were never recorded or
+    /// not synced, as for takes pulled from another machine: unknown is left to
+    /// the reader to reject, never presumed to be this device.
     ///
     /// [`classifier_enrollments`]: Self::classifier_enrollments
     pub fn classifier_loudness_samples(&self) -> Result<Vec<LoudnessSample>> {
@@ -1963,12 +2072,11 @@ impl Store {
              UNION ALL
              SELECT CASE feedback.state
                         WHEN 'corrected' THEN feedback.target_class
-                        ELSE events.event_type
+                        ELSE feedback.original_class
                     END,
                     feedback.peak_dbfs - feedback.noise_floor_dbfs,
                     feedback.capture_device_id
                FROM event_feedback feedback
-               JOIN events ON events.uuid = feedback.event_uuid
               WHERE feedback.embedding IS NOT NULL
                 AND feedback.state IN ('confirmed', 'corrected')",
         )?;
@@ -2042,11 +2150,10 @@ impl Store {
 
         let mut stmt = self.conn.prepare(
             "SELECT feedback.event_uuid, feedback.state, feedback.target_class,
-                    events.event_type, feedback.feedback_updated_at,
+                    feedback.original_class, feedback.feedback_updated_at,
                     feedback.peak_dbfs, feedback.model_version, feedback.synced_at,
                     feedback.noise_floor_dbfs
                FROM event_feedback feedback
-               JOIN events ON events.uuid = feedback.event_uuid
               WHERE feedback.state != 'none'
               ORDER BY feedback.feedback_updated_at, feedback.event_uuid",
         )?;
@@ -2347,10 +2454,8 @@ impl Store {
     }
 }
 
-fn feedback_classifier_effect(
-    feedback: &EventFeedback,
-    original_class: EventType,
-) -> Vec<(EventType, bool, bool, Vec<u8>)> {
+fn feedback_classifier_effect(feedback: &EventFeedback) -> Vec<(EventType, bool, bool, Vec<u8>)> {
+    let original_class = feedback.original_class;
     let Some(embedding) = feedback.embedding.as_deref() else {
         return Vec::new();
     };
@@ -2388,7 +2493,7 @@ fn parse_source(s: &str) -> Source {
 mod tests {
     use super::*;
 
-    fn sample_event(uuid: &str) -> Event {
+    pub(super) fn sample_event(uuid: &str) -> Event {
         Event {
             uuid: uuid.to_string(),
             event_type: EventType::Sniffle,
@@ -2419,7 +2524,7 @@ mod tests {
         }
     }
 
-    fn feedback_input(
+    pub(super) fn feedback_input(
         desired_state: EventFeedbackState,
         target_class: Option<EventType>,
     ) -> FeedbackMutationInput {
@@ -2440,6 +2545,43 @@ mod tests {
                  ALTER TABLE events DROP COLUMN runner_up_score;
                  ALTER TABLE events DROP COLUMN decision_margin;
                  ALTER TABLE events DROP COLUMN win_source;",
+            ),
+            (
+                13,
+                "DROP TRIGGER event_feedback_goes_with_its_event;
+                 ALTER TABLE event_feedback RENAME TO event_feedback_13;
+                 DROP INDEX idx_event_feedback_state;
+                 CREATE TABLE event_feedback (
+                    event_uuid          TEXT PRIMARY KEY
+                                        REFERENCES events(uuid) ON DELETE CASCADE,
+                    state               TEXT NOT NULL
+                                        CHECK (state IN ('none','confirmed','corrected','false_positive')),
+                    target_class        TEXT NULL,
+                    embedding           BLOB NULL,
+                    embedding_dim       INTEGER NULL,
+                    model_version       TEXT NULL,
+                    peak_dbfs           REAL NULL,
+                    mean_dbfs           REAL NULL,
+                    noise_floor_dbfs    REAL NULL,
+                    capture_device_id   TEXT NULL,
+                    actor_device_id     TEXT NOT NULL,
+                    feedback_updated_at TEXT NOT NULL,
+                    synced_at           TEXT NULL,
+                    server_revision     INTEGER NOT NULL DEFAULT 0,
+                    CHECK ((state = 'corrected' AND target_class IS NOT NULL)
+                        OR (state != 'corrected' AND target_class IS NULL)),
+                    CHECK ((embedding IS NULL AND embedding_dim IS NULL)
+                        OR (embedding IS NOT NULL AND embedding_dim > 0
+                            AND length(embedding) = embedding_dim * 4))
+                 );
+                 INSERT INTO event_feedback
+                 SELECT event_uuid, state, target_class, embedding, embedding_dim,
+                        model_version, peak_dbfs, mean_dbfs, noise_floor_dbfs,
+                        capture_device_id, actor_device_id, feedback_updated_at,
+                        synced_at, server_revision
+                   FROM event_feedback_13;
+                 DROP TABLE event_feedback_13;
+                 CREATE INDEX idx_event_feedback_state ON event_feedback (state);",
             ),
             (
                 12,
@@ -2605,6 +2747,40 @@ mod tests {
                 .unwrap();
         }
 
+        // Feedback on events another device recorded has no event here.
+        let remote = |uuid: &str, state, target_class| EventFeedback {
+            event_uuid: uuid.to_string(),
+            original_class: EventType::Cough,
+            state,
+            target_class,
+            embedding: Some(vec![0.1, 0.2]),
+            embedding_dim: Some(2),
+            model_version: None,
+            peak_dbfs: Some(-20.0),
+            mean_dbfs: Some(-30.0),
+            noise_floor_dbfs: Some(-60.0),
+            capture_device_id: Some("phone".to_string()),
+            actor_device_id: "phone".to_string(),
+            feedback_updated_at: "2026-07-01T09:00:00.000001Z".to_string(),
+            synced_at: None,
+            server_revision: 1,
+        };
+        store
+            .reconcile_feedback(
+                &[
+                    remote("remote-ok", EventFeedbackState::Confirmed, None),
+                    remote(
+                        "remote-fix",
+                        EventFeedbackState::Corrected,
+                        Some(EventType::Sniffle),
+                    ),
+                    remote("remote-bad", EventFeedbackState::FalsePositive, None),
+                ],
+                None,
+            )
+            .unwrap();
+        assert!(store.get_event("remote-ok").unwrap().is_none());
+
         let sample = |class, peak_snr_db, device: Option<&str>| LoudnessSample {
             class,
             peak_snr_db,
@@ -2619,6 +2795,8 @@ mod tests {
             sample(EventType::Hawk, None, None),
             sample(confirmed, Some(31.25), Some("mic-device")),
             sample(EventType::NoseBlow, Some(31.25), Some("mic-device")),
+            sample(EventType::Cough, Some(40.0), Some("phone")),
+            sample(EventType::Sniffle, Some(40.0), Some("phone")),
         ];
         expected.sort_by_key(|s| (s.class.as_str(), s.capture_device_id.clone()));
         assert_eq!(samples, expected);
@@ -2779,7 +2957,7 @@ mod tests {
     }
 
     #[test]
-    fn confirmation_is_device_local_and_unavailable_feedback_still_persists() {
+    fn confirmation_is_durable_sync_work_and_unavailable_feedback_still_persists() {
         let store = Store::open_in_memory().unwrap();
         store.insert_event(&sample_event("confirmed")).unwrap();
         let confirmed = store
@@ -2791,8 +2969,8 @@ mod tests {
         assert!(confirmed.event_changed);
         assert!(!confirmed.classifier_changed);
         assert!(
-            !confirmed.sync_required,
-            "confirmation has no legacy flag transport"
+            confirmed.sync_required,
+            "the document itself is what syncs, with or without a flag"
         );
         assert!(!confirmed.embedding_available);
         assert!(store.classifier_enrollments().unwrap().is_empty());
@@ -2809,7 +2987,7 @@ mod tests {
             .unwrap();
         assert!(cleared.event_changed);
         assert!(!cleared.classifier_changed);
-        assert!(!cleared.sync_required);
+        assert!(cleared.sync_required);
         assert_eq!(
             store.event_feedback("confirmed").unwrap().unwrap().state,
             EventFeedbackState::None
@@ -2996,6 +3174,182 @@ mod tests {
             let legacy = store.get_event("legacy-event").unwrap().unwrap();
             assert_eq!(legacy.uncertainty, None);
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Every connection migrates on opening, and the app opens several at once. A
+    /// populated v11 database has to come through that whole.
+    #[test]
+    fn feedback_sync_migration_keeps_every_document_when_opened_concurrently() {
+        let dir = std::env::temp_dir().join(format!("sinus-migrate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.db");
+
+        // Stamps as earlier versions wrote them, oldest first, and what each becomes.
+        let stamps = [
+            ("not a time", "1970-01-01T00:00:00.000000Z"),
+            ("2026-07-01T09:00:00+00:00", "2026-07-01T09:00:00.000000Z"),
+            (
+                "2026-07-01T09:00:00.123456789+00:00",
+                "2026-07-01T09:00:00.123456Z",
+            ),
+            (
+                "2026-07-01T09:00:00.123457+00:00",
+                "2026-07-01T09:00:00.123457Z",
+            ),
+            ("2026-07-01T11:00:01.5+02:00", "2026-07-01T09:00:01.500000Z"),
+        ];
+        let states = [
+            (EventFeedbackState::None, None),
+            (EventFeedbackState::Confirmed, None),
+            (EventFeedbackState::FalsePositive, None),
+            (EventFeedbackState::Corrected, Some(EventType::Hawk)),
+            (EventFeedbackState::Confirmed, None),
+        ];
+        let before: Vec<EventFeedback> = {
+            let store = Store::open(&path).unwrap();
+            for (i, (state, target)) in states.into_iter().enumerate() {
+                let uuid = format!("event-{i}");
+                store.insert_event(&sample_event(&uuid)).unwrap();
+                // One without an embedding, the rest with levels of their own.
+                if i != 2 {
+                    store
+                        .put_event_embedding_full(EventEmbeddingInsert {
+                            event_uuid: &uuid,
+                            embedding: &[i as f32, 0.5],
+                            loudness: Some(WindowLoudness {
+                                peak_dbfs: -10.0 - i as f32,
+                                mean_dbfs: -20.0,
+                                noise_floor_dbfs: -50.0,
+                            }),
+                            model_version: Some("model@1"),
+                            capture_device_id: Some("microphone"),
+                        })
+                        .unwrap();
+                }
+                store
+                    .apply_event_feedback(
+                        &uuid,
+                        feedback_input(EventFeedbackState::FalsePositive, None),
+                    )
+                    .unwrap();
+                store
+                    .apply_event_feedback(&uuid, feedback_input(state, target))
+                    .unwrap();
+            }
+            rewind_schema_to(&store, 11);
+            for (i, (stamp, _)) in stamps.iter().enumerate() {
+                store
+                    .conn
+                    .execute(
+                        "UPDATE event_feedback SET feedback_updated_at = ?2,
+                                synced_at = ?3, server_revision = ?4
+                          WHERE event_uuid = ?1",
+                        params![
+                            format!("event-{i}"),
+                            stamp,
+                            (i == 4).then_some("2026-07-02T00:00:00+00:00"),
+                            i as i64,
+                        ],
+                    )
+                    .unwrap();
+            }
+            let mut read = store
+                .conn
+                .prepare(
+                    "SELECT f.*, e.event_type AS original_class
+                       FROM event_feedback f JOIN events e ON e.uuid = f.event_uuid
+                      ORDER BY f.event_uuid",
+                )
+                .unwrap();
+            let rows = read
+                .query_map([], Store::row_to_event_feedback)
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            rows
+        };
+        assert_eq!(before.len(), stamps.len());
+
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    Store::open(&path).unwrap();
+                });
+            }
+        });
+
+        let store = Store::open(&path).unwrap();
+        for (old, (_, canonical)) in before.iter().zip(stamps) {
+            let migrated = store.event_feedback(&old.event_uuid).unwrap().unwrap();
+            assert_eq!(
+                migrated,
+                EventFeedback {
+                    feedback_updated_at: canonical.to_string(),
+                    ..old.clone()
+                }
+            );
+        }
+        assert!(stamps.is_sorted_by_key(|(_, canonical)| canonical));
+
+        // Everything the PHR has not seen goes up as soon as its event has.
+        let uuids: Vec<String> = before.iter().map(|f| f.event_uuid.clone()).collect();
+        assert!(store.due_feedback().unwrap().is_empty());
+        store.mark_uploaded(&uuids, Utc::now()).unwrap();
+        let due: Vec<String> = store
+            .due_feedback()
+            .unwrap()
+            .into_iter()
+            .map(|(uuid, _)| uuid)
+            .collect();
+        assert_eq!(due, uuids[..4]);
+
+        // The rebuilt table still refuses what the old one did.
+        for assignment in [
+            "state = 'unheard of'",
+            "state = NULL",
+            "state = 'corrected', target_class = NULL",
+            "state = 'none', target_class = 'hawk'",
+            "embedding_dim = 3",
+            "embedding = NULL",
+            "actor_device_id = NULL",
+            "feedback_updated_at = NULL",
+            "server_revision = NULL",
+            "event_uuid = 'event-0'",
+        ] {
+            assert!(
+                store
+                    .conn
+                    .execute(
+                        &format!(
+                            "UPDATE event_feedback SET {assignment} WHERE event_uuid = 'event-3'"
+                        ),
+                        [],
+                    )
+                    .is_err(),
+                "{assignment}"
+            );
+        }
+        let has_index: bool = store
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master
+                  WHERE type = 'index' AND name = 'idx_event_feedback_state'
+                    AND tbl_name = 'event_feedback')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(has_index);
+
+        // And a document still goes with its event.
+        store.purge(&uuids[..1]).unwrap();
+        assert!(store.event_feedback(&uuids[0]).unwrap().is_none());
+        assert!(store.event_feedback(&uuids[1]).unwrap().is_some());
+
+        drop(store);
         std::fs::remove_dir_all(&dir).ok();
     }
 

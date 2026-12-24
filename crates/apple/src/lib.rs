@@ -1406,6 +1406,14 @@ impl AppleEngine {
         })
     }
 
+    /// Waits for the writer, which an inference may hold briefly.
+    fn reload_synced_enrollments(&self) -> Result<(), AppleEngineError> {
+        self.lock()?.reload_enrollments()?;
+        #[cfg(test)]
+        self.feedback_reload_count.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn reader(&self) -> Result<MutexGuard<'_, Store>, AppleEngineError> {
         self.reader.lock().map_err(|_| AppleEngineError::Engine {
             message: "engine read lock was poisoned".to_string(),
@@ -1658,15 +1666,21 @@ impl SyncController {
             // this thread was still writing to the database, letting another
             // shell take the machine mid-flush.
             let engine = Arc::clone(&engine);
+            let publish = move |snapshot: SyncStatusSnapshot| {
+                if let Ok(mut slot) = status.lock() {
+                    *slot = snapshot.clone();
+                }
+                observer.on_status(snapshot);
+            };
             std::thread::spawn(move || {
                 run_sync_driver(
+                    &engine,
                     store,
                     tokens,
-                    observer,
+                    publish,
                     wake,
                     manual_requested,
                     quitting,
-                    status,
                 );
                 drop(engine);
             })
@@ -1784,19 +1798,19 @@ impl Drop for SyncController {
     }
 }
 
-/// The driver thread body: tick `SyncDriver` in a loop, publish each result to
-/// `observer` and the shared `status` cell, and sleep on `wake` between ticks.
+/// The driver thread body: tick `SyncDriver` in a loop, `publish` each result to
+/// the observer and the shared status cell, and sleep on `wake` between ticks.
 /// Mirrors `apps/desktop/src/sync.rs::run_sync`; the difference is that state
 /// reaches the shell via a push (`SyncObserver::on_status`) instead of a
 /// shared-memory struct the UI polls.
 fn run_sync_driver(
+    engine: &AppleEngine,
     mut store: Store,
     tokens: Arc<dyn TokenStore>,
-    observer: Arc<dyn SyncObserver>,
+    publish: impl Fn(SyncStatusSnapshot),
     wake: Arc<(Mutex<u64>, Condvar)>,
     manual_requested: Arc<AtomicBool>,
     quitting: Arc<AtomicBool>,
-    status: Arc<Mutex<SyncStatusSnapshot>>,
 ) {
     let mut driver = SyncDriver::new(FlushPolicy::default(), tokens);
     let mut last_success_epoch_ms: Option<i64> = None;
@@ -1809,8 +1823,14 @@ fn run_sync_driver(
         };
         let output = driver.tick(&mut store, input);
 
-        if output.flushed.is_some() {
+        if let Some(outcome) = &output.flushed {
             last_success_epoch_ms = Some(Utc::now().timestamp_millis());
+            // What was learned on another device has to reach the live matcher.
+            if outcome.reload_enrollments {
+                if let Err(error) = engine.reload_synced_enrollments() {
+                    eprintln!("sync: could not reload the matcher: {error}");
+                }
+            }
         }
 
         let snapshot = SyncStatusSnapshot {
@@ -1822,10 +1842,7 @@ fn run_sync_driver(
             error: output.error,
             last_success_epoch_ms,
         };
-        if let Ok(mut slot) = status.lock() {
-            *slot = snapshot.clone();
-        }
-        observer.on_status(snapshot);
+        publish(snapshot);
 
         if output.done {
             break;
@@ -2269,7 +2286,7 @@ mod tests {
         let repeated = engine.confirm_event(event.uuid.clone()).unwrap();
         assert!(!repeated.event_changed);
         assert!(!repeated.classifier_changed);
-        assert!(!repeated.sync_required);
+        assert!(repeated.sync_required, "nothing has been uploaded yet");
         assert!(matches!(repeated.effect, AppleTrainingEffect::Unchanged));
         assert_eq!(engine.feedback_reload_count.load(Ordering::Relaxed), 1);
 
@@ -2906,6 +2923,70 @@ mod tests {
         }
 
         controller.shutdown(2_000);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Feedback given on another device changes the matcher that is already running,
+    /// and only when there is something new in it.
+    #[test]
+    fn feedback_pulled_from_the_phr_reloads_the_live_matcher_once() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", server.server_addr());
+        let stop = Arc::new(AtomicBool::new(false));
+        let serving = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let Ok(Some(request)) = server.recv_timeout(Duration::from_millis(20)) else {
+                        continue;
+                    };
+                    let is_feedback = request.url().ends_with("/sinus-event-feedback");
+                    let body = r#"{"sinus_event_feedback":[{
+                        "source_event_uuid":"11111111-2222-4333-8444-555555555555",
+                        "event_type":"cough","state":"confirmed","target_class":null,
+                        "embedding":"AACAPwAAAAA=","embedding_dim":2,
+                        "model_version":"model@1","peak_dbfs":null,"mean_dbfs":null,
+                        "noise_floor_dbfs":null,"capture_device_id":"phone",
+                        "actor_device_id":"phone","server_revision":1,
+                        "feedback_updated_at":"2026-07-01T09:00:00.000000Z"}]}"#;
+                    let response = if is_feedback {
+                        tiny_http::Response::from_string(body)
+                    } else {
+                        tiny_http::Response::from_string("{}").with_status_code(404)
+                    };
+                    request.respond(response).ok();
+                }
+            })
+        };
+
+        let (engine, dir) = temp_engine();
+        engine.set_server_url(url).unwrap();
+        engine.set_patient_id(Some(7)).unwrap();
+        let controller = SyncController::new(
+            Arc::clone(&engine),
+            Arc::new(TestTokenProvider::new(Some("secret"))),
+            Arc::new(TestObserver::default()),
+        )
+        .unwrap();
+
+        let flush = || {
+            let before = controller.status().last_success_epoch_ms;
+            controller.sync_now();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while controller.status().last_success_epoch_ms == before {
+                assert!(Instant::now() < deadline, "{:?}", controller.status());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        flush();
+        assert_eq!(engine.feedback_reload_count.load(Ordering::Relaxed), 1);
+        assert_eq!(engine.training().unwrap().groups.len(), 1);
+        flush();
+        assert_eq!(engine.feedback_reload_count.load(Ordering::Relaxed), 1);
+
+        controller.shutdown(2_000);
+        stop.store(true, Ordering::Relaxed);
+        serving.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 

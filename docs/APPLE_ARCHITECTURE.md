@@ -120,6 +120,10 @@ ticks, so a poll would be either stale or a reason to wake it. The observer is
 called on the driver thread, so Swift implementations hop to the main actor
 before touching UI state.
 
+When a flush brings down new Teach takes, or feedback from another device that
+changes a classifier example, the driver thread reloads the engine's live matcher
+itself; Swift has nothing to forward.
+
 `SyncController::new` takes `Arc<AppleEngine>`, which is what makes it
 structurally impossible to sync a database this process does not own — the
 engine holds the `InstanceGuard`. The driver thread holds its own reference for
