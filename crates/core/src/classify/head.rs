@@ -100,7 +100,16 @@ impl LabelHead {
     /// says how clearly the head told it from the next class, and no score rises
     /// above YAMNet's highest except to [`MAX_SCORE_ALONE`]. Speech and breathing
     /// stay YAMNet's own.
-    pub fn rescore(&self, native: &NativeScores, embedding: &[f32]) -> NativeScores {
+    ///
+    /// When the likeliest of the four is a class the user turned off (`enabled`),
+    /// the sound must not fire as the next likeliest instead. The others can then
+    /// only be scaled down, never above what YAMNet itself gave them.
+    pub fn rescore(
+        &self,
+        native: &NativeScores,
+        embedding: &[f32],
+        enabled: impl Fn(EventType) -> bool,
+    ) -> NativeScores {
         let Some(logits) = self.logits(embedding) else {
             return *native;
         };
@@ -122,7 +131,8 @@ impl LabelHead {
         ]
         .into_iter()
         .fold(0.0, f32::max);
-        let alone = match EventType::parse(CLASSES[likeliest]) {
+        let likeliest_class = EventType::parse(CLASSES[likeliest]);
+        let alone = match likeliest_class {
             Some(EventType::Sniffle | EventType::ThroatClearing) => {
                 (SCORE_PER_LOG_ODDS * (likeliest_logit - logits[NONE])).min(MAX_SCORE_ALONE)
             }
@@ -130,12 +140,20 @@ impl LabelHead {
         };
         let evidence = heard.max(alone);
         let top = likeliest_logit.max(logits[NONE]);
-        let share = |k: usize| evidence * (logits[k] - top).exp();
+        let turned_off = likeliest_class.is_some_and(|class| !enabled(class));
+        let share = |k: usize, own: f32| {
+            let share = evidence * (logits[k] - top).exp();
+            if turned_off && k != likeliest {
+                share.min(own)
+            } else {
+                share
+            }
+        };
         NativeScores {
-            cough: share(0),
-            throat_clearing: share(1),
-            sniffle: share(2),
-            sneeze: share(3),
+            cough: share(0, native.cough),
+            throat_clearing: share(1, native.throat_clearing),
+            sniffle: share(2, native.sniffle),
+            sneeze: share(3, native.sneeze),
             ..*native
         }
     }
@@ -152,6 +170,21 @@ impl LabelHead {
                 self.weights[k][i] * CLASSES.len() as f32 - others
             })
             .collect()
+    }
+
+    /// An embedding between two classes, the first of them just ahead.
+    pub(crate) fn close_example(&self, first: &str, second: &str) -> Vec<f32> {
+        let index = |class: &str| CLASSES.iter().position(|c| *c == class).unwrap();
+        let (a, b) = (self.clear_example(first), self.clear_example(second));
+        (0..=1000)
+            .map(|step| step as f32 / 1000.0)
+            .map(|t| (a.iter().zip(&b)).map(move |(a, b)| t * a + (1.0 - t) * b))
+            .map(Iterator::collect::<Vec<f32>>)
+            .find(|mix| {
+                let logits = self.logits(mix).unwrap();
+                logits[index(first)] > logits[index(second)]
+            })
+            .unwrap()
     }
 }
 
@@ -181,6 +214,11 @@ mod tests {
         e
     }
 
+    /// With every class on.
+    fn rescore(native: &NativeScores, embedding: &[f32]) -> NativeScores {
+        toy().rescore(native, embedding, |_| true)
+    }
+
     fn sneeze(score: f32) -> NativeScores {
         NativeScores {
             sneeze: score,
@@ -207,7 +245,7 @@ mod tests {
 
     #[test]
     fn a_renamed_class_takes_over_the_score_of_the_one_yamnet_heard() {
-        let got = toy().rescore(&sneeze(0.8), &embedding([-5.0, -5.0, 3.0, 2.0, -5.0]));
+        let got = rescore(&sneeze(0.8), &embedding([-5.0, -5.0, 3.0, 2.0, -5.0]));
         assert!((got.sniffle - 0.8).abs() < 1e-5, "{got:?}");
         // e^-1 as likely, so that share of the score.
         assert!((got.sneeze - 0.8 * (-1.0f32).exp()).abs() < 1e-5, "{got:?}");
@@ -217,7 +255,7 @@ mod tests {
 
     #[test]
     fn a_sound_that_is_none_of_them_loses_its_score() {
-        let got = toy().rescore(&sneeze(0.8), &embedding([-4.0, -4.0, -4.0, 2.0, 5.0]));
+        let got = rescore(&sneeze(0.8), &embedding([-4.0, -4.0, -4.0, 2.0, 5.0]));
         assert!((got.sneeze - 0.8 * (-3.0f32).exp()).abs() < 1e-5, "{got:?}");
         assert!(got.sniffle < got.sneeze);
     }
@@ -227,7 +265,7 @@ mod tests {
     #[test]
     fn the_head_speaks_up_alone_for_sniffles_and_throat_clears_only() {
         let silent = NativeScores::default();
-        let alone = |logits| toy().rescore(&silent, &embedding(logits));
+        let alone = |logits| rescore(&silent, &embedding(logits));
         let got = alone([-1.0, -1.0, 1.0, -1.0, 0.0]);
         assert!((got.sniffle - SCORE_PER_LOG_ODDS).abs() < 1e-5, "{got:?}");
         assert_eq!(alone([-1.0, 5.0, 0.0, 0.0, -5.0]).throat_clearing, 0.4);
@@ -238,8 +276,46 @@ mod tests {
             "`none` led"
         );
         // YAMNet's own score wins when it is higher.
-        let got = toy().rescore(&sneeze(0.6), &embedding([0.0, 0.0, 5.0, 0.0, -5.0]));
+        let got = rescore(&sneeze(0.6), &embedding([0.0, 0.0, 5.0, 0.0, -5.0]));
         assert!((got.sniffle - 0.6).abs() < 1e-5, "{got:?}");
+    }
+
+    /// With the likeliest class turned off, a close second is not lifted into its
+    /// place, whether the head or YAMNet found the sound and even when `none`
+    /// leads, but keeps what YAMNet heard of it.
+    #[test]
+    fn a_disabled_class_does_not_pass_its_score_on() {
+        let no_cough = |class| class != EventType::Cough;
+        let cough = |sneeze| NativeScores {
+            cough: 0.8,
+            sneeze,
+            ..Default::default()
+        };
+        let close = embedding([3.0, -4.0, -4.0, 2.06, -4.0]);
+        let shared = 0.8 * (-0.94f32).exp();
+
+        assert!((rescore(&cough(0.0), &close).sneeze - shared).abs() < 1e-5);
+        let got = toy().rescore(&cough(0.0), &close, no_cough);
+        assert_eq!(got.sneeze, 0.0);
+        assert!((got.cough - 0.8).abs() < 1e-5, "still what it sounds like");
+        let got = toy().rescore(&cough(0.2), &close, no_cough);
+        assert_eq!(got.sneeze, 0.2, "never above YAMNet's own");
+        let got = toy().rescore(&cough(0.5), &close, no_cough);
+        assert!((got.sneeze - shared).abs() < 1e-5, "but still lowered");
+
+        let unsure = embedding([1.0, -4.0, -4.0, 0.9, 1.1]);
+        assert!(rescore(&cough(0.0), &unsure).sneeze > 0.6);
+        let got = toy().rescore(&cough(0.0), &unsure, no_cough);
+        assert_eq!(got.sneeze, 0.0);
+
+        let sniff = embedding([-4.0, 2.0, 2.5, -4.0, -4.0]);
+        let silent = NativeScores::default();
+        let got = toy().rescore(&silent, &sniff, |class| class != EventType::Sniffle);
+        assert_eq!(got.throat_clearing, 0.0);
+
+        // Turning off any other class changes nothing.
+        let got = toy().rescore(&cough(0.0), &close, |class| class != EventType::Sneeze);
+        assert!((got.sneeze - shared).abs() < 1e-5);
     }
 
     #[test]
@@ -251,7 +327,7 @@ mod tests {
             vec![0.0; EMBED_DIM],
             vec![f32::NAN; EMBED_DIM],
         ] {
-            let got = toy().rescore(&native, &bad);
+            let got = rescore(&native, &bad);
             assert_eq!((got.sneeze, got.sniffle), (0.8, 0.0));
         }
     }

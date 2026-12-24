@@ -661,7 +661,9 @@ impl<E: Embedder> Pipeline<E> {
                     None => Default::default(),
                 };
                 let native = match self.head {
-                    Some(head) => head.rescore(&native, &features.embedding),
+                    Some(head) => head.rescore(&native, &features.embedding, |class| {
+                        self.decision.config.is_enabled(class)
+                    }),
                     None => native,
                 };
                 // Personalized examples are deliberately ignored when YAMNet says
@@ -1280,6 +1282,23 @@ mod tests {
         config.decision.enabled.insert(EventType::Sniffle, false);
         let disabled = Pipeline::new(config, embedder("sniffle", "yamnet-test"));
         assert_eq!(fired(disabled), []);
+
+        // Nor when the head finds a sneeze almost as likely, unless YAMNet does.
+        let close = |native_sneeze, sniffle_on| {
+            let mut scores = vec![0.0; crate::classify::embed::AUDIOSET_CLASSES];
+            scores[AudiosetMap::default().sniff] = 0.8;
+            scores[AudiosetMap::default().sneeze] = native_sneeze;
+            let mut embedder = embedder("sniffle", "yamnet-test");
+            embedder.features.audioset_scores = Some(scores);
+            embedder.features.embedding = LabelHead::shipped().close_example("sniffle", "sneeze");
+            let mut config = PipelineConfig::default();
+            let enabled = &mut config.decision.enabled;
+            enabled.insert(EventType::Sniffle, sniffle_on);
+            fired(Pipeline::new(config, embedder))
+        };
+        assert_eq!(close(0.0, true), [(EventType::Sniffle, 0.8)]);
+        assert_eq!(close(0.0, false), []);
+        assert_eq!(close(0.5, false), [(EventType::Sneeze, 0.5)]);
 
         // The user's own examples still outrank it.
         let taught = Enrollment {
