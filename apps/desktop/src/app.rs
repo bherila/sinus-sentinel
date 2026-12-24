@@ -8,7 +8,7 @@
 use chrono::Utc;
 use eframe::egui;
 use egui_plot::{Bar, BarChart, Legend, Plot};
-use sinus_core::store::{EnrollmentSummary, Store};
+use sinus_core::store::Store;
 use sinus_core::sync::Mode;
 use sinus_core::types::{loudness_label, Event, EventType};
 
@@ -16,7 +16,7 @@ use crate::shared::{ModelStatus, SharedStatus, TeachState};
 use sinus_app::instance::InstanceGuard;
 use sinus_app::settings;
 use sinus_app::state::{self, local_offset_minutes, PauseState};
-use sinus_app::teach::{self, ClassStatus};
+use sinus_app::teach::{self, ClassStatus, DuplicateChoice, PendingTake, StatusCache};
 
 /// Menu item ids.
 #[cfg_attr(test, allow(dead_code))]
@@ -160,6 +160,7 @@ pub struct SinusApp {
     shared: SharedStatus,
     instance: InstanceGuard,
     pending_enrollment_action: Option<EnrollmentAction>,
+    class_statuses: StatusCache,
     history_message: String,
     history: HistorySnapshot,
     window_visible: bool,
@@ -219,6 +220,7 @@ impl SinusApp {
             shared,
             instance,
             pending_enrollment_action: None,
+            class_statuses: StatusCache::default(),
             history_message: String::new(),
             history: HistorySnapshot::default(),
             window_visible: false,
@@ -263,6 +265,30 @@ impl SinusApp {
                 // re-teaches this device on its next pull.
                 self.shared.request_sync_now();
             }
+            Err(error) => {
+                self.form.enrollment_message = format!("Could not update training: {error}");
+            }
+        }
+    }
+
+    /// Save the near-duplicate take the user was asked about, or drop it when
+    /// `choice` is `None`.
+    fn answer_duplicate(&mut self, pending: &PendingTake, choice: Option<DuplicateChoice>) {
+        let Some(choice) = choice else {
+            self.shared.reset_teach_feedback();
+            self.form.enrollment_message =
+                "Discarded the take. Your training is unchanged.".to_string();
+            return;
+        };
+        match teach::resolve_duplicate(&self.store, pending, choice) {
+            Ok(result) => {
+                self.form.enrollment_message.clear();
+                self.shared.reset_teach_feedback();
+                self.shared.finish_teach(&result);
+                self.shared.request_enrollment_reload();
+                self.shared.request_sync_now();
+            }
+            // The question stays up, so it can be answered again.
             Err(error) => {
                 self.form.enrollment_message = format!("Could not update training: {error}");
             }
@@ -847,12 +873,23 @@ impl SinusApp {
         ui.separator();
         ui.heading("Teach mode");
         ui.label("Teach your own sounds. Raw audio is discarded; only an embedding is saved — and synced to the PHR, if connected, so other machines inherit your training.");
-        ui.label("Record one clear sound after the short get-ready countdown. Add 3–5 varied takes per class.");
+        ui.label("Record one clear sound after the short get-ready countdown. Add 3–5 varied takes per class; nearly identical takes count as one.");
 
         let feedback = self.shared.teach_feedback();
         let busy = matches!(feedback.state, TeachState::Armed | TeachState::Recording);
         let model_ready = self.shared.model() == ModelStatus::Onnx;
         let enrollments = self.store.enrollment_summaries().unwrap_or_default();
+        let statuses = self
+            .class_statuses
+            .get(&self.store)
+            .cloned()
+            .unwrap_or_default();
+        let status_of = |class| {
+            statuses
+                .get(&class)
+                .copied()
+                .unwrap_or(ClassStatus::Untrained)
+        };
 
         egui::ScrollArea::vertical()
             .id_salt("teach_classes")
@@ -863,11 +900,12 @@ impl SinusApp {
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
                             ui.strong(class.as_str().replace('_', " "));
-                            ui.label(enrollment_status(&class_examples));
+                            ui.label(enrollment_status(status_of(class), class_examples.len()));
                             if ui
                                 .add_enabled(model_ready && !busy, egui::Button::new("Record take"))
                                 .clicked()
                             {
+                                self.form.enrollment_message.clear();
                                 self.shared.request_teach(class);
                             }
                             if ui
@@ -995,8 +1033,7 @@ impl SinusApp {
             }
             (TeachState::Saved, Some(class)) => {
                 // The badge's own rule, so this line cannot contradict it.
-                let status = teach::class_status(&teach::positive_takes(&enrollments, class));
-                let verdict = if status == ClassStatus::Ready {
+                let verdict = if status_of(class) == ClassStatus::Ready {
                     "good"
                 } else {
                     "keep adding varied samples"
@@ -1020,6 +1057,33 @@ impl SinusApp {
                 );
             }
             _ => {}
+        }
+        if let (TeachState::Saved, Some(note)) = (feedback.state, feedback.note) {
+            ui.label(note.text());
+        }
+        if let Some(pending) = self.shared.pending_duplicate() {
+            let mut answer = None;
+            ui.group(|ui| {
+                ui.colored_label(egui::Color32::YELLOW, pending.question());
+                ui.label(format!(
+                    "Earlier take: {}",
+                    format_enrollment_time(&pending.duplicate_created_at)
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button("Keep both").clicked() {
+                        answer = Some(Some(DuplicateChoice::KeepBoth));
+                    }
+                    if ui.button("Replace earlier take").clicked() {
+                        answer = Some(Some(DuplicateChoice::Replace));
+                    }
+                    if ui.button("Discard this take").clicked() {
+                        answer = Some(None);
+                    }
+                });
+            });
+            if let Some(choice) = answer {
+                self.answer_duplicate(&pending, choice);
+            }
         }
 
         ui.separator();
@@ -1060,12 +1124,16 @@ fn class_color(class: EventType, dark: bool) -> egui::Color32 {
     }
 }
 
-/// Renders `teach::class_status` — kept in `sinus_app` so the SwiftUI client's
-/// badge and this one cannot disagree about what "ready" means.
-fn enrollment_status(examples: &[EnrollmentSummary]) -> String {
-    let count = examples.len();
-    match teach::class_status(examples) {
+/// Renders a class's `ClassStatus` — decided in `sinus_app` so the SwiftUI
+/// client's badge and this one cannot disagree about what "ready" means.
+fn enrollment_status(status: ClassStatus, count: usize) -> String {
+    match status {
         ClassStatus::Untrained => "not trained".to_string(),
+        // Enough takes by number but not by variety needs saying, or the badge
+        // looks wrong next to the list.
+        ClassStatus::Inactive { needed } if count >= teach::MIN_TAKES => {
+            format!("inactive • {count} takes, some nearly identical • needs {needed} more varied")
+        }
         ClassStatus::Inactive { needed } => format!("inactive • needs {needed} more"),
         ClassStatus::Ready => format!("ready • {count} takes"),
         ClassStatus::Active => format!("active • {count} takes • add varied takes"),

@@ -196,6 +196,10 @@ struct TrainingSettingsView: View {
     private func statusText(_ status: TrainingStatus, count: Int) -> String {
         switch status {
         case .untrained: "not trained"
+        // Enough takes by number but not by variety needs saying, or the badge
+        // looks wrong next to the list.
+        case .inactive(let needed) where count >= Int(teachMinTakes()):
+            "inactive • \(count) takes, some nearly identical • needs \(needed) more varied"
         case .inactive(let needed): "inactive • needs \(needed) more"
         case .ready: "ready • \(count) takes"
         case .active: "active • \(count) takes • add varied takes"
