@@ -184,7 +184,8 @@ embedding. A guided Teach take stores the peak of its embedded window as
 effect just before the take, since a sustained take can itself be adopted as the
 room. Unknown values, including every row from before these columns, stay NULL.
 Apart from a take's `peak_dbfs`, which syncs with the enrollment, they are local
-for now. No classification decision reads any of them.
+for now. Only the disabled loudness ranking (§4.1 ④) reads them, and only rows
+whose `capture_device_id` is this device.
 
 **False positive vs. correction.** A false positive is a misdetection: retained
 (a health record should keep the fact that the classifier erred) but excluded
