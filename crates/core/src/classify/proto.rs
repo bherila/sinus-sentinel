@@ -182,6 +182,18 @@ impl PrototypeMatcher {
             .collect()
     }
 
+    /// [`similarities`](Self::similarities) for the classes with enough examples
+    /// to fire ([`MIN_POSITIVE_EXAMPLES`]) — the ones a match is contested by.
+    pub fn active_similarities(&self, embedding: &[f32]) -> Vec<(EventType, f32)> {
+        let mut similarities = self.similarities(embedding);
+        similarities.retain(|(class, _)| {
+            self.prototypes.iter().any(|prototype| {
+                prototype.class == *class && prototype.examples >= MIN_POSITIVE_EXAMPLES
+            })
+        });
+        similarities
+    }
+
     /// Cosine similarity to the nearest negative that applies to `class` — an
     /// unscoped one (a plain false-positive report) or one scoped to this class
     /// (half of a correction). −1 if none applies.
@@ -199,18 +211,6 @@ impl PrototypeMatcher {
         self.nearest_negative(embedding, class) >= NEGATIVE_VETO_THRESHOLD
     }
 
-    /// Similarity to each class with enough examples to be active, best first.
-    fn active_similarities(&self, embedding: &[f32]) -> Vec<(EventType, f32)> {
-        let mut similarities = self.similarities(embedding);
-        similarities.retain(|(class, _)| {
-            self.prototypes.iter().any(|prototype| {
-                prototype.class == *class && prototype.examples >= MIN_POSITIVE_EXAMPLES
-            })
-        });
-        similarities.sort_by(|a, b| b.1.total_cmp(&a.1));
-        similarities
-    }
-
     /// Whether a class clears the similarity threshold and beats its nearest
     /// negative by the margin.
     fn clears_own_gates(&self, embedding: &[f32], class: EventType, similarity: f32) -> bool {
@@ -226,17 +226,18 @@ impl PrototypeMatcher {
     /// and the runner-up positive class by `negative_margin`. Returns `None` if
     /// nothing qualifies.
     pub fn best_match(&self, embedding: &[f32]) -> Option<(EventType, f32)> {
-        let similarities = self.active_similarities(embedding);
+        let mut similarities = self.active_similarities(embedding);
+        similarities.sort_by(|a, b| b.1.total_cmp(&a.1));
         let &(class, best) = similarities.first()?;
         let runner_up = similarities.get(1).map(|(_, sim)| *sim).unwrap_or(-1.0);
         (self.clears_own_gates(embedding, class, best) && best >= runner_up + self.negative_margin)
             .then_some((class, best))
     }
 
-    /// Every active class that clears the threshold and its own negatives, best
-    /// first. Unlike [`best_match`](Self::best_match) this says nothing about
-    /// whether the leader is clear of the runner-up, so on its own it is not
-    /// grounds to fire.
+    /// Every active class that clears the threshold and its own negatives, in no
+    /// particular order. Unlike [`best_match`](Self::best_match) this says
+    /// nothing about whether the leader is clear of the runner-up, so on its own
+    /// it is not grounds to fire.
     pub fn qualifying_matches(&self, embedding: &[f32]) -> Vec<(EventType, f32)> {
         let mut matches = self.active_similarities(embedding);
         matches.retain(|&(class, sim)| self.clears_own_gates(embedding, class, sim));
