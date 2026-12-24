@@ -1180,11 +1180,11 @@ mod tests {
                         // The client now checks per-item verdicts, and uuids are
                         // random, so a canned body cannot name them. This
                         // sentinel makes the mock accept whatever it was sent.
-                        // Its verdicts depend on the fields it was sent.
+                        Some(body) if body == ACCEPT_ALL => (200, accept_all_response(&last_body)),
+                        // This one's verdicts depend on the fields it was sent.
                         Some(body) if body == PRE_UNCERTAINTY_PHR => {
                             (200, pre_uncertainty_response(&last_body))
                         }
-                        Some(body) if body == ACCEPT_ALL => (200, accept_all_response(&last_body)),
                         Some(body) => (200, body.clone()),
                         None => (404, "{}".to_string()),
                     };
