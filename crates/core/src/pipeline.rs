@@ -21,6 +21,9 @@ use chrono::{DateTime, Utc};
 
 use crate::classify::decision::{DecisionEngine, WindowHit, WindowScores};
 use crate::classify::embed::Embedder;
+use crate::classify::loudness::{
+    self, CandidateSource, LoudnessConfig, LoudnessProfiles, LoudnessRanking,
+};
 use crate::classify::native::AudiosetMap;
 use crate::classify::proto::PrototypeMatcher;
 use crate::error::Result;
@@ -37,6 +40,8 @@ pub struct PipelineConfig {
     pub gate: crate::gate::GateConfig,
     pub decision: crate::classify::decision::DecisionConfig,
     pub session: SessionConfig,
+    /// Loudness ranking of already-eligible candidates; off by default.
+    pub loudness: LoudnessConfig,
 }
 
 impl PipelineConfig {
@@ -70,6 +75,9 @@ pub struct WindowRecord {
     pub scores: Vec<(EventType, f32)>,
     /// The decided firing class, if any.
     pub hit: Option<WindowHit>,
+    /// How loudness ranked the eligible candidates. `None` when the ranker is
+    /// disabled, or when nothing fired and there was nothing to rank.
+    pub loudness: Option<LoudnessRanking>,
 }
 
 /// Result of running the pipeline over a buffer.
@@ -479,6 +487,7 @@ impl<E: Embedder> Pipeline<E> {
                     speech: 0.0,
                     scores: Vec::new(),
                     hit: None,
+                    loudness: None,
                 });
             } else {
                 let patch = st.assemble_patch(&self.mel, frame_start);
@@ -506,31 +515,35 @@ impl<E: Embedder> Pipeline<E> {
                 // native label (notably nose-blow-as-sneeze and sniff-as-cough),
                 // while still applying the normal threshold, energy, and speech
                 // guards to the personalized candidate.
-                let hit = proto_hit
-                    .and_then(|personalized| {
-                        let personalized_scores = WindowScores::merge(
-                            &crate::classify::native::NativeScores {
-                                speech: native.speech,
-                                ..Default::default()
-                            },
-                            &[personalized],
-                            energy_peak,
-                        );
-                        self.decision.decide(&personalized_scores)
-                    })
-                    .or(native_hit);
+                let personalized_hit = proto_hit.and_then(|personalized| {
+                    self.decision.decide(&personalized_scores(
+                        native.speech,
+                        personalized,
+                        energy_peak,
+                    ))
+                });
+                let hit = personalized_hit.or(native_hit);
                 // A reported false positive vetoes every path, native included —
                 // a negative enrolled from a bad detection must suppress the
                 // same sound even when YAMNet (not a prototype) produced the
                 // label. The veto is scoped to the class it was reported
                 // against, so recharacterizing a sound suppresses only the wrong
                 // label and leaves the corrected one free to fire.
-                let hit = hit.filter(|candidate| {
-                    !self
-                        .proto
-                        .as_ref()
-                        .is_some_and(|m| m.vetoes(&features.embedding, candidate.event_type))
+                let hit =
+                    hit.filter(|candidate| !self.vetoes(&features.embedding, candidate.event_type));
+
+                // Loudness comes last, and only when something is already going
+                // to fire: it can swap the winner for another class that passed
+                // everything above, never fire a window that would stay silent.
+                let ranking = hit.filter(|_| self.cfg.loudness.enabled).map(|baseline| {
+                    let source = if personalized_hit.is_some() {
+                        CandidateSource::Personalized
+                    } else {
+                        CandidateSource::Native
+                    };
+                    self.rank_by_loudness(source, baseline, &scores, &features.embedding, levels)
                 });
+                let hit = ranking.as_ref().map(|r| r.selected).or(hit);
 
                 let mut sorted: Vec<(EventType, f32)> =
                     scores.scores.iter().map(|(&k, &v)| (k, v)).collect();
@@ -558,6 +571,7 @@ impl<E: Embedder> Pipeline<E> {
                     speech: scores.speech,
                     scores: sorted,
                     hit,
+                    loudness: ranking,
                 });
             }
 
@@ -565,6 +579,56 @@ impl<E: Embedder> Pipeline<E> {
             st.prune((p + 1) * hops_per_patch_hop, (p + 1) * PATCH_HOP_FRAMES);
         }
         Ok(())
+    }
+
+    /// Whether a reported false positive keeps this class from firing on this
+    /// sound.
+    fn vetoes(&self, embedding: &[f32], class: EventType) -> bool {
+        self.proto
+            .as_ref()
+            .is_some_and(|matcher| matcher.vetoes(embedding, class))
+    }
+
+    /// Rank `baseline` against every other class that passed the same gates on
+    /// the same head. A personalized match outranks the native head and scores on
+    /// a different scale, so rivals never cross from one to the other.
+    fn rank_by_loudness(
+        &self,
+        source: CandidateSource,
+        baseline: WindowHit,
+        scores: &WindowScores,
+        embedding: &[f32],
+        levels: Option<WindowLevels>,
+    ) -> LoudnessRanking {
+        let mut rivals: Vec<WindowHit> = match (source, &self.proto) {
+            (CandidateSource::Personalized, Some(matcher)) => matcher
+                .qualifying_matches(embedding)
+                .into_iter()
+                .filter_map(|(class, similarity)| {
+                    let alone =
+                        personalized_scores(scores.speech, (class, similarity), scores.energy_peak);
+                    let hit = self
+                        .decision
+                        .eligible(&alone)
+                        .find(|hit| hit.event_type == class);
+                    hit
+                })
+                .collect(),
+            _ => self.decision.eligible(scores).collect(),
+        };
+        rivals.retain(|rival| !self.vetoes(embedding, rival.event_type));
+
+        let no_profiles = LoudnessProfiles::default();
+        loudness::rank(
+            &self.cfg.loudness,
+            self.proto
+                .as_ref()
+                .map_or(&no_profiles, PrototypeMatcher::loudness_profiles),
+            source,
+            levels.map(|l| l.peak_dbfs - l.floor_dbfs),
+            baseline,
+            rivals,
+        )
     }
 
     /// Convert a detected event to a persistable [`Event`] with metadata.
@@ -592,6 +656,23 @@ impl<E: Embedder> Pipeline<E> {
             rejected_at: None,
         }
     }
+}
+
+/// One personalized match as a window of its own, so it meets the same threshold,
+/// energy and speech guards without the native scores beside it.
+fn personalized_scores(
+    speech: f32,
+    personalized: (EventType, f32),
+    energy_peak: bool,
+) -> WindowScores {
+    WindowScores::merge(
+        &crate::classify::native::NativeScores {
+            speech,
+            ..Default::default()
+        },
+        &[personalized],
+        energy_peak,
+    )
 }
 
 /// Streaming front-end (SPEC §1, live capture). Owns persistent gate/sessionizer/
