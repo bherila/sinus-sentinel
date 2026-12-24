@@ -416,9 +416,9 @@ pub enum TrainingStatus {
     Untrained,
     /// Some takes, but fewer than `teach_min_takes()`; `needed` more to go.
     Inactive { needed: u32 },
-    /// Enough takes to fire, but the most recent one scored poorly.
+    /// Enough takes to fire, but most of the scored ones are poor.
     Active,
-    /// Enough takes, and the latest one was clean.
+    /// Enough takes, and most of the scored ones are clean.
     Ready,
 }
 
@@ -453,8 +453,8 @@ pub struct TeachTake {
     pub synced: bool,
 }
 
-impl From<sinus_core::store::StoredEnrollment> for TeachTake {
-    fn from(value: sinus_core::store::StoredEnrollment) -> Self {
+impl From<sinus_core::store::EnrollmentSummary> for TeachTake {
+    fn from(value: sinus_core::store::EnrollmentSummary) -> Self {
         Self {
             id: value.id,
             created_at: value.created_at,
@@ -497,8 +497,8 @@ pub struct TeachResult {
     pub similarity: f32,
     pub separation: f32,
     pub peak_dbfs: Option<f32>,
-    /// Whether this take alone clears the bar `status` applies. Computed by
-    /// `sinus_app::teach::TeachResult::is_good` so the two cannot disagree.
+    /// Whether the class is `TrainingStatus::Ready` with this take included, so
+    /// this and `ClassTraining::status` cannot disagree.
     pub good: bool,
 }
 
