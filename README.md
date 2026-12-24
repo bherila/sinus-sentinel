@@ -8,9 +8,10 @@ a personal health record (PHR) backend.
 
 **No raw audio is ever persisted or transmitted.** Classification runs locally
 (YAMNet ONNX + few-shot prototype matching); what leaves the device is event
-metadata (type, timestamp, duration, confidence, burst count, loudness) and —
-only once you connect a PHR — the derived embeddings behind Teach mode, so your
-personalized detector follows you between machines. Embeddings are opaque float
+metadata (type, timestamp, duration, confidence, burst count, loudness, and how
+close the runner-up was) and — only once you connect a PHR — the derived
+embeddings behind Teach mode, so your personalized detector follows you between
+machines. Embeddings are opaque float
 vectors from which audio cannot be reconstructed, and they never leave the device
 in offline modes. Offline-first, with a strict mode that is structurally
 incapable of network I/O.
@@ -131,6 +132,10 @@ I/O path exists at all.
   events with their peak loudness in dBFS. While a sound is being analyzed a
   **🔊 heard something** line appears, so the app is not silent during the
   second or two before a classification lands.
+- **Needs review** lists the past week's detections the app was least sure of,
+  the most uncertain first, with what else each could have been. Confirm, report
+  or correct one and it leaves the list; **Undo** puts it back. Events recorded
+  before this was measured never appear.
 - **✕ Report false positive** on any recent event stops it counting — here and
   in the PHR — and enrolls the sound's embedding as a negative for the class
   that fired, so the detector stops applying that label to near-identical
