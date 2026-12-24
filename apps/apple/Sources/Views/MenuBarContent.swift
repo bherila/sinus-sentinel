@@ -49,6 +49,20 @@ struct MenuBarContent: View {
                 }
             }
         }
+        Menu("I just made a sound") {
+            MissedSoundButtons()
+        }
+        .disabled(host.missedSound.isListening || host.missedSoundUnavailableReason != nil)
+        // Choosing a type closes the menu, so the answer is here the next time it
+        // opens, and in the main window.
+        if let message = host.missedSound.message {
+            Text(message)
+        }
+        if host.missedSound.canUndo {
+            Button("Undo") {
+                Task { await host.missedSound.undo() }
+            }
+        }
         // A `Picker` placed directly in menu content renders as a native
         // submenu with the current selection checkmarked — no extra `Menu`
         // wrapper needed.

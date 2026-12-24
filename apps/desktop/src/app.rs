@@ -473,7 +473,9 @@ impl SinusApp {
         if outcome.sync_required {
             self.shared.request_sync_now();
         }
-        self.history_message = if outcome.event_changed {
+        self.history_message = if outcome.event_removed {
+            "Removed the sound you reported, and the training derived from it.".to_string()
+        } else if outcome.event_changed {
             "Restored the original event and removed the training derived from this feedback."
                 .to_string()
         } else {

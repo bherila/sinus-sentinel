@@ -737,6 +737,11 @@ public protocol AppleEngineProtocol: AnyObject, Sendable {
      */
     func isMonitoring() throws  -> Bool
 
+    /**
+     * Where the last report stands.
+     */
+    func missedSoundReply() throws  -> MissedSoundReply
+
     func pause() throws  -> PauseSnapshot
 
     /**
@@ -783,6 +788,13 @@ public protocol AppleEngineProtocol: AnyObject, Sendable {
      * for the rules.
      */
     func reportFalsePositive(eventUuid: String) throws  -> AppleFeedbackResult
+
+    /**
+     * "I just made a sound": log and learn from a sound of this type that the
+     * detector missed. Usually answers `Listening` first, as a sound takes about two
+     * seconds to analyse. Monitoring must keep running until the answer is there.
+     */
+    func reportMissedSound(eventType: AppleEventType) throws  -> MissedSoundReply
 
     /**
      * Save the take `enroll_take` last returned as a near-duplicate, and reload
@@ -846,6 +858,12 @@ public protocol AppleEngineProtocol: AnyObject, Sendable {
      * so refreshing Settings cannot queue behind a Core ML inference.
      */
     func training() throws  -> TrainingSnapshot
+
+    /**
+     * Take back what a report did, by the uuid it gave. An event the report created
+     * is removed; one the detector had logged gets its earlier feedback back.
+     */
+    func undoMissedSound(eventUuid: String) throws  -> MissedSoundResult
 
 }
 open class AppleEngine: AppleEngineProtocol, @unchecked Sendable {
@@ -1108,6 +1126,18 @@ open func isMonitoring()throws  -> Bool  {
 })
 }
 
+    /**
+     * Where the last report stands.
+     */
+open func missedSoundReply()throws  -> MissedSoundReply  {
+    return try  FfiConverterTypeMissedSoundReply_lift(try rustCallWithError(FfiConverterTypeAppleEngineError_lift) {
+        uniffiCallStatus in
+    uniffi_sinus_apple_fn_method_appleengine_missed_sound_reply(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+
 open func pause()throws  -> PauseSnapshot  {
     return try  FfiConverterTypePauseSnapshot_lift(try rustCallWithError(FfiConverterTypeAppleEngineError_lift) {
         uniffiCallStatus in
@@ -1219,6 +1249,21 @@ open func reportFalsePositive(eventUuid: String)throws  -> AppleFeedbackResult  
     uniffi_sinus_apple_fn_method_appleengine_report_false_positive(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(eventUuid),uniffiCallStatus
+    )
+})
+}
+
+    /**
+     * "I just made a sound": log and learn from a sound of this type that the
+     * detector missed. Usually answers `Listening` first, as a sound takes about two
+     * seconds to analyse. Monitoring must keep running until the answer is there.
+     */
+open func reportMissedSound(eventType: AppleEventType)throws  -> MissedSoundReply  {
+    return try  FfiConverterTypeMissedSoundReply_lift(try rustCallWithError(FfiConverterTypeAppleEngineError_lift) {
+        uniffiCallStatus in
+    uniffi_sinus_apple_fn_method_appleengine_report_missed_sound(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeAppleEventType_lower(eventType),uniffiCallStatus
     )
 })
 }
@@ -1391,6 +1436,20 @@ open func training()throws  -> TrainingSnapshot  {
         uniffiCallStatus in
     uniffi_sinus_apple_fn_method_appleengine_training(
             self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+
+    /**
+     * Take back what a report did, by the uuid it gave. An event the report created
+     * is removed; one the detector had logged gets its earlier feedback back.
+     */
+open func undoMissedSound(eventUuid: String)throws  -> MissedSoundResult  {
+    return try  FfiConverterTypeMissedSoundResult_lift(try rustCallWithError(FfiConverterTypeAppleEngineError_lift) {
+        uniffiCallStatus in
+    uniffi_sinus_apple_fn_method_appleengine_undo_missed_sound(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(eventUuid),uniffiCallStatus
     )
 })
 }
@@ -2749,6 +2808,11 @@ public struct AppleFeedbackResult: Equatable, Hashable {
      */
     public let event: AppleEvent
     public let eventChanged: Bool
+    /**
+     * The event is gone: undoing the user's own report of a missed sound takes the
+     * whole report back. `event` is then as it was, and has no row any more.
+     */
+    public let eventRemoved: Bool
     public let classifierChanged: Bool
     public let syncRequired: Bool
     public let effect: AppleTrainingEffect
@@ -2759,9 +2823,14 @@ public struct AppleFeedbackResult: Equatable, Hashable {
     public init(
         /**
          * The event as it now stands, so the caller can replace its row without refetching.
-         */event: AppleEvent, eventChanged: Bool, classifierChanged: Bool, syncRequired: Bool, effect: AppleTrainingEffect, progress: AppleTrainingProgress?) {
+         */event: AppleEvent, eventChanged: Bool,
+        /**
+         * The event is gone: undoing the user's own report of a missed sound takes the
+         * whole report back. `event` is then as it was, and has no row any more.
+         */eventRemoved: Bool, classifierChanged: Bool, syncRequired: Bool, effect: AppleTrainingEffect, progress: AppleTrainingProgress?) {
         self.event = event
         self.eventChanged = eventChanged
+        self.eventRemoved = eventRemoved
         self.classifierChanged = classifierChanged
         self.syncRequired = syncRequired
         self.effect = effect
@@ -2786,6 +2855,7 @@ public struct FfiConverterTypeAppleFeedbackResult: FfiConverterRustBuffer {
             try AppleFeedbackResult(
                 event: FfiConverterTypeAppleEvent.read(from: &buf),
                 eventChanged: FfiConverterBool.read(from: &buf),
+                eventRemoved: FfiConverterBool.read(from: &buf),
                 classifierChanged: FfiConverterBool.read(from: &buf),
                 syncRequired: FfiConverterBool.read(from: &buf),
                 effect: FfiConverterTypeAppleTrainingEffect.read(from: &buf),
@@ -2796,6 +2866,7 @@ public struct FfiConverterTypeAppleFeedbackResult: FfiConverterRustBuffer {
     public static func write(_ value: AppleFeedbackResult, into buf: inout [UInt8]) {
         FfiConverterTypeAppleEvent.write(value.event, into: &buf)
         FfiConverterBool.write(value.eventChanged, into: &buf)
+        FfiConverterBool.write(value.eventRemoved, into: &buf)
         FfiConverterBool.write(value.classifierChanged, into: &buf)
         FfiConverterBool.write(value.syncRequired, into: &buf)
         FfiConverterTypeAppleTrainingEffect.write(value.effect, into: &buf)
@@ -3619,6 +3690,88 @@ public func FfiConverterTypeHistorySnapshot_lift(_ buf: RustBuffer) throws -> Hi
 #endif
 public func FfiConverterTypeHistorySnapshot_lower(_ value: HistorySnapshot) -> RustBuffer {
     return FfiConverterTypeHistorySnapshot.lower(value)
+}
+
+
+/**
+ * What a report of a missed sound, or undoing it, came to. Swift must use each
+ * bit directly rather than deriving it from the message.
+ */
+public struct MissedSoundResult: Equatable, Hashable {
+    /**
+     * In the wording every shell uses.
+     */
+    public let message: String
+    /**
+     * What to pass to `undo_missed_sound`. Nil when there is nothing to undo.
+     */
+    public let undoEventUuid: String?
+    public let historyChanged: Bool
+    public let trainingChanged: Bool
+    public let syncRequired: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * In the wording every shell uses.
+         */message: String,
+        /**
+         * What to pass to `undo_missed_sound`. Nil when there is nothing to undo.
+         */undoEventUuid: String?, historyChanged: Bool, trainingChanged: Bool, syncRequired: Bool) {
+        self.message = message
+        self.undoEventUuid = undoEventUuid
+        self.historyChanged = historyChanged
+        self.trainingChanged = trainingChanged
+        self.syncRequired = syncRequired
+    }
+
+
+
+
+}
+
+#if compiler(>=6)
+extension MissedSoundResult: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMissedSoundResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MissedSoundResult {
+        return
+            try MissedSoundResult(
+                message: FfiConverterString.read(from: &buf),
+                undoEventUuid: FfiConverterOptionString.read(from: &buf),
+                historyChanged: FfiConverterBool.read(from: &buf),
+                trainingChanged: FfiConverterBool.read(from: &buf),
+                syncRequired: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MissedSoundResult, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.message, into: &buf)
+        FfiConverterOptionString.write(value.undoEventUuid, into: &buf)
+        FfiConverterBool.write(value.historyChanged, into: &buf)
+        FfiConverterBool.write(value.trainingChanged, into: &buf)
+        FfiConverterBool.write(value.syncRequired, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMissedSoundResult_lift(_ buf: RustBuffer) throws -> MissedSoundResult {
+    return try FfiConverterTypeMissedSoundResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMissedSoundResult_lower(_ value: MissedSoundResult) -> RustBuffer {
+    return FfiConverterTypeMissedSoundResult.lower(value)
 }
 
 
@@ -5078,6 +5231,85 @@ public func FfiConverterTypeEnrollmentProvenance_lower(_ value: EnrollmentProven
 
 
 
+/**
+ * Where a report of a missed sound stands. Mirrors `sinus_app::missed::MissedReply`.
+ */
+
+public enum MissedSoundReply: Equatable, Hashable {
+
+    /**
+     * Audio from before the tap is still being analysed. Call `missed_sound_reply`
+     * again after this long.
+     */
+    case listening(retryAfterMs: UInt32
+    )
+    case finished(result: MissedSoundResult
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension MissedSoundReply: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMissedSoundReply: FfiConverterRustBuffer {
+    typealias SwiftType = MissedSoundReply
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MissedSoundReply {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        case 1: return .listening(retryAfterMs: try FfiConverterUInt32.read(from: &buf)
+        )
+
+        case 2: return .finished(result: try FfiConverterTypeMissedSoundResult.read(from: &buf)
+        )
+
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: MissedSoundReply, into buf: inout [UInt8]) {
+        switch value {
+
+
+        case let .listening(retryAfterMs):
+            writeInt(&buf, Int32(1))
+            FfiConverterUInt32.write(retryAfterMs, into: &buf)
+
+
+        case let .finished(result):
+            writeInt(&buf, Int32(2))
+            FfiConverterTypeMissedSoundResult.write(result, into: &buf)
+
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMissedSoundReply_lift(_ buf: RustBuffer) throws -> MissedSoundReply {
+    return try FfiConverterTypeMissedSoundReply.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMissedSoundReply_lower(_ value: MissedSoundReply) -> RustBuffer {
+    return FfiConverterTypeMissedSoundReply.lower(value)
+}
+
+
+
 public
 enum ModelError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
 
@@ -6132,6 +6364,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_sinus_apple_checksum_method_appleengine_is_monitoring() != 25031) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_sinus_apple_checksum_method_appleengine_missed_sound_reply() != 12297) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_sinus_apple_checksum_method_appleengine_pause() != 33017) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -6157,6 +6392,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_sinus_apple_checksum_method_appleengine_report_false_positive() != 32853) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_sinus_apple_checksum_method_appleengine_report_missed_sound() != 57949) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_sinus_apple_checksum_method_appleengine_resolve_duplicate_take() != 58195) {
@@ -6202,6 +6440,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_sinus_apple_checksum_method_appleengine_training() != 505) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_sinus_apple_checksum_method_appleengine_undo_missed_sound() != 51243) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_sinus_apple_checksum_method_modelrunner_model_version() != 62086) {

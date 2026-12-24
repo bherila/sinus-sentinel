@@ -36,7 +36,10 @@ use crate::mel::{
 use crate::session::{
     power_to_dbfs, DetectedEvent, SessionConfig, Sessionizer, WindowLevels, WindowObservation,
 };
-use crate::types::{Event, EventType, ScoreSource, Source};
+use crate::types::{Event, EventType, ScoreSource, Source, SAMPLE_RATE};
+
+/// Length of the audio behind one classifier window, ms.
+pub const WINDOW_MS: i64 = (PATCH_SAMPLES * 1000 / SAMPLE_RATE as usize) as i64;
 
 /// Pipeline tuning — the per-stage configs (SPEC §4.1).
 #[derive(Debug, Clone, Default)]
@@ -108,6 +111,75 @@ pub struct EventContext {
     pub model_version: String,
 }
 
+/// How far back [`StreamingPipeline::recent_windows`] reaches. A window is only
+/// analysed about two seconds after it began, so this covers the ten seconds before
+/// a moment for as long as its last window takes to arrive.
+const RECENT_WINDOWS_MS: i64 = 12_000;
+
+/// One recently analysed window, kept in memory so that a sound the detector did
+/// not log can still be learned from when the user says it was there. Holds what
+/// the model made of the window, never its audio.
+#[derive(Debug, Clone)]
+pub struct RecentWindow {
+    /// Window start, ms since the stream began.
+    pub time_ms: i64,
+    /// Start of the window's loudest gate hop. Overlapping windows that hold the
+    /// same sound agree on it.
+    pub loudest_ms: i64,
+    pub levels: WindowLevels,
+    /// The loudest hop is at least as far over the room as it takes to open the
+    /// gate. Windows of pre-roll and tail are analysed without this.
+    pub stands_out: bool,
+    /// Speech is strong enough that personalized matching ignores the window.
+    pub speech_dominant: bool,
+    /// Per-class scores, highest first.
+    pub scores: Vec<(EventType, f32)>,
+    pub embedding: Vec<f32>,
+}
+
+impl RecentWindow {
+    /// Past the last sample the window covers.
+    pub fn end_ms(&self) -> i64 {
+        self.time_ms + WINDOW_MS
+    }
+
+    /// What the detector gave `class` here, in 0..=1: 0 for a class it has no
+    /// score for, as for one that is only taught and was not matched.
+    pub fn score(&self, class: EventType) -> f32 {
+        let scored = self.scores.iter().find(|(scored, _)| *scored == class);
+        match scored {
+            // Rounding can take a cosine similarity past 1.
+            Some((_, score)) if !score.is_nan() => score.clamp(0.0, 1.0),
+            _ => 0.0,
+        }
+    }
+
+    /// The window as a detection of `class`, for a sound the user names rather
+    /// than the detector. The confidence is the detector's own score for the class,
+    /// so usually below its threshold. Nothing was decided, so there is no
+    /// uncertainty to record.
+    pub fn as_detection(&self, class: EventType) -> DetectedEvent {
+        let hop_ms = (PATCH_HOP_FRAMES * HOP_LEN * 1000 / SAMPLE_RATE as usize) as i64;
+        DetectedEvent {
+            event_type: class,
+            start_ms: self.time_ms,
+            end_ms: self.time_ms,
+            duration_ms: hop_ms,
+            confidence: self.score(class),
+            burst_count: 1,
+            peak_dbfs: Some(self.levels.peak_dbfs),
+            mean_dbfs: Some(power_to_dbfs(
+                self.levels.power_sum,
+                self.levels.mean_hops as usize,
+            )),
+            noise_floor_dbfs: Some(self.levels.floor_dbfs),
+            uncertainty: None,
+            embedding: self.embedding.clone(),
+            embedding_loudness: Some(self.levels.loudness()),
+        }
+    }
+}
+
 /// Persistent, incrementally-fed engine state (gate ①, mel framing ②, sessionizer
 /// ⑤ plus the rolling buffers needed to reproduce the batch path exactly across
 /// arbitrary push boundaries). Owned by [`StreamingPipeline`]; constructed fresh
@@ -150,6 +222,8 @@ struct StreamState {
 
     /// Absolute index of the next patch to finalize.
     next_patch: usize,
+    /// Active windows of the last [`RECENT_WINDOWS_MS`], oldest first.
+    recent: VecDeque<RecentWindow>,
 }
 
 impl StreamState {
@@ -175,6 +249,7 @@ impl StreamState {
             #[cfg(test)]
             mel_frames_computed: 0,
             next_patch: 0,
+            recent: VecDeque::new(),
         }
     }
 
@@ -342,6 +417,21 @@ impl StreamState {
             window_mean_dbfs: power_to_dbfs(window_energy, window_samples),
             floor_dbfs: floor_dbfs.unwrap_or(peak_dbfs),
         })
+    }
+
+    /// Absolute index of the loudest hop in `[hop_start, hop_end)`.
+    fn loudest_hop(&self, hop_start: usize, hop_end: usize) -> usize {
+        let level = |k: usize| self.hops_rms.get(k - self.hops_base).copied();
+        (hop_start..hop_end).fold(
+            hop_start,
+            |best, k| {
+                if level(k) > level(best) {
+                    k
+                } else {
+                    best
+                }
+            },
+        )
     }
 
     /// The part of the patch starting at `frame_start` that lies at or beyond
@@ -521,6 +611,17 @@ impl<E: Embedder> Pipeline<E> {
             let tail = st.patch_tail(frame_start, hop_end);
             let levels = st.patch_levels(hop_start, hop_end, hops_per_patch_hop, &tail);
 
+            // Both by the clock, not by the next detection: a sound followed by
+            // quiet is logged, and what was heard is forgotten, all the same.
+            out.events.extend(st.sessionizer.close_stale(time_ms));
+            while st
+                .recent
+                .front()
+                .is_some_and(|w| w.end_ms() < time_ms - RECENT_WINDOWS_MS)
+            {
+                st.recent.pop_front();
+            }
+
             if !is_active {
                 out.windows.push(WindowRecord {
                     time_ms,
@@ -616,6 +717,21 @@ impl<E: Embedder> Pipeline<E> {
                     }) {
                         out.events.push(ev);
                     }
+                }
+
+                if let Some(levels) = levels {
+                    let margin = self.cfg.gate.open_margin_db;
+                    st.recent.push_back(RecentWindow {
+                        time_ms,
+                        loudest_ms: (st.loudest_hop(hop_start, hop_end)
+                            * self.cfg.gate.hop_ms as usize)
+                            as i64,
+                        levels,
+                        stands_out: levels.peak_dbfs - levels.floor_dbfs >= margin,
+                        speech_dominant: scores.speech > self.decision.config.speech_dominant,
+                        scores: sorted.clone(),
+                        embedding: features.embedding,
+                    });
                 }
 
                 out.windows.push(WindowRecord {
@@ -800,6 +916,40 @@ impl<E: Embedder> StreamingPipeline<E> {
         Ok(self.inner.stream_flush(&mut self.state)?.events)
     }
 
+    /// The analysed windows of about the last twelve seconds, oldest first. Quiet
+    /// ones are never analysed, so are not here. Emptied by
+    /// [`reset_stream`](Self::reset_stream).
+    pub fn recent_windows(&self) -> impl Iterator<Item = &RecentWindow> {
+        self.state.recent.iter()
+    }
+
+    /// How much audio the stream has been fed, ms: "now" on the clock of
+    /// [`RecentWindow::time_ms`].
+    pub fn stream_ms(&self) -> i64 {
+        (self.state.total_samples * 1000 / SAMPLE_RATE as usize) as i64
+    }
+
+    /// Every window beginning before this has been analysed. It trails
+    /// [`stream_ms`](Self::stream_ms) by about two seconds: a window's own length,
+    /// and the look-ahead that decides whether it is analysed at all.
+    pub fn analysed_ms(&self) -> i64 {
+        (self.state.next_patch * PATCH_HOP_FRAMES * HOP_LEN * 1000 / SAMPLE_RATE as usize) as i64
+    }
+
+    /// Close the events still open to further windows, as if a gap had followed.
+    pub fn close_sessions(&mut self) -> Vec<DetectedEvent> {
+        self.state.sessionizer.flush()
+    }
+
+    /// Someone logged the sound in the window at `time_ms` as `class`: windows
+    /// that arrive later must not make a second event of it. See
+    /// [`Sessionizer::hold`].
+    pub fn hold_detections(&mut self, class: EventType, time_ms: i64) {
+        self.state
+            .sessionizer
+            .hold(class, time_ms, time_ms + WINDOW_MS);
+    }
+
     /// Stamp metadata onto a detected event (delegates to the inner pipeline).
     pub fn to_event(&self, d: &DetectedEvent, ctx: &EventContext) -> Event {
         self.inner.to_event(d, ctx)
@@ -852,6 +1002,69 @@ mod tests {
             0,
             "quiet-room processing must remain gate-only"
         );
+    }
+
+    /// Live monitoring cannot wait for the next sound to learn that this one ended.
+    #[test]
+    fn an_event_is_emitted_while_the_room_is_quiet() {
+        let mut pipeline = StreamingPipeline::new(PipelineConfig::default(), BandHeuristicEmbedder);
+        let mut signal = synth::white_noise(16_000, 0.003, 1);
+        signal.extend(synth::sine(16_000, 16_000, 300.0, 0.6));
+        signal.extend(synth::white_noise(16_000 * 6, 0.003, 2));
+        let mut events = Vec::new();
+        for chunk in signal.chunks(777) {
+            events.extend(pipeline.push(chunk).unwrap());
+        }
+        assert_eq!(events.len(), 1);
+        assert!(pipeline.flush().unwrap().is_empty());
+    }
+
+    #[test]
+    fn recent_windows_are_bounded_and_forgotten() {
+        let mut pipeline = StreamingPipeline::new(PipelineConfig::default(), BandHeuristicEmbedder);
+        pipeline
+            .push(&synth::white_noise(16_000 * 3, 0.003, 1))
+            .unwrap();
+        assert_eq!(pipeline.recent_windows().count(), 0, "quiet is not kept");
+
+        // One burst: every window that holds it agrees when it was loudest, and
+        // only those stand out.
+        let mut signal = synth::white_noise(16_000 * 6, 0.003, 2);
+        for (sample, tone) in signal[16_000..]
+            .iter_mut()
+            .zip(synth::sine(800, 16_000, 300.0, 0.6))
+        {
+            *sample += tone;
+        }
+        pipeline.push(&signal).unwrap();
+        let standing_out: Vec<i64> = pipeline
+            .recent_windows()
+            .filter(|w| w.stands_out)
+            .map(|w| w.loudest_ms)
+            .collect();
+        assert!((1..=2).contains(&standing_out.len()), "{standing_out:?}");
+        assert!(standing_out.iter().all(|&ms| ms == 4_000));
+        assert!(pipeline.recent_windows().any(|w| !w.stands_out));
+
+        // An open gate for minutes keeps no more than the horizon.
+        let mut tone = Vec::new();
+        for second in 0..60 {
+            let amplitude = if second % 2 == 0 { 0.6 } else { 0.06 };
+            tone.extend(synth::sine(16_000, 16_000, 300.0, amplitude));
+        }
+        pipeline.push(&tone).unwrap();
+        let kept = pipeline.recent_windows().count();
+        assert!((20..=26).contains(&kept), "{kept} windows");
+
+        // Quiet lets go of them as time passes, and a reset at once.
+        pipeline
+            .push(&synth::white_noise(16_000 * 8, 0.003, 3))
+            .unwrap();
+        let fewer = pipeline.recent_windows().count();
+        assert!(0 < fewer && fewer < kept);
+        pipeline.reset_stream();
+        assert_eq!(pipeline.recent_windows().count(), 0);
+        assert_eq!((pipeline.stream_ms(), pipeline.analysed_ms()), (0, 0));
     }
 
     /// Loudness is recorded, and a loud event is measurably louder than a quiet

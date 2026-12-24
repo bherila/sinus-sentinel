@@ -29,6 +29,7 @@ func makeEvent(
 func makeFeedbackResult(
     event: AppleEvent = makeEvent(),
     eventChanged: Bool = true,
+    eventRemoved: Bool = false,
     classifierChanged: Bool = false,
     syncRequired: Bool = true,
     effect: AppleTrainingEffect = .applied,
@@ -37,6 +38,7 @@ func makeFeedbackResult(
     AppleFeedbackResult(
         event: event,
         eventChanged: eventChanged,
+        eventRemoved: eventRemoved,
         classifierChanged: classifierChanged,
         syncRequired: syncRequired,
         effect: effect,

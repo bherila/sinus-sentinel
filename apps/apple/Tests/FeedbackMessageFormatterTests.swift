@@ -98,6 +98,11 @@ func testFeedbackMessageFormatter() {
             == "This event had no feedback to undo; detection was unchanged.",
         "undo, !eventChanged"
     )
+    expect(
+        FeedbackMessageFormatter.message(action: .undo, result: makeFeedbackResult(eventRemoved: true), originalClass: "cough", targetClass: nil)
+            == "Removed the sound you reported, and the training derived from it.",
+        "undo of a reported missed sound"
+    )
 
     // grouped removal
     expect(
