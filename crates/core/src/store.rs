@@ -6,7 +6,11 @@
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
-use crate::classify::proto::Enrollment;
+use crate::classify::proto::{Enrollment, PrototypeMatcher};
+use crate::classify::takes::{
+    independent_takes, nearest_duplicate, Take, TakePolicy, TEACH_DUPLICATE_SIMILARITY,
+    TEACH_DUPLICATE_SNR_DB, TEACH_MAX_TAKES_PER_CLASS,
+};
 use crate::error::{Error, Result};
 use crate::session::DetectedEvent;
 use crate::types::{peak_snr_db, Event, EventType, Source, WindowLoudness};
@@ -103,6 +107,58 @@ pub struct EnrollmentSummary {
     pub model_version: Option<String>,
     pub source_event_uuid: Option<String>,
     pub synced: bool,
+}
+
+impl StoredEnrollment {
+    /// The part redundancy between takes is judged on.
+    pub fn as_take(&self) -> Take<'_> {
+        Take {
+            uuid: &self.uuid,
+            embedding: &self.enrollment.embedding,
+            peak_snr_db: self.peak_snr_db,
+        }
+    }
+}
+
+/// One matcher example with what [`activation_counts`] needs to know about it.
+struct ClassifierExample {
+    enrollment: Enrollment,
+    /// Set for guided takes; `None` for examples derived from event feedback.
+    guided_uuid: Option<Vec<u8>>,
+    peak_snr_db: Option<f32>,
+}
+
+/// See [`Store::classifier_enrollment_counts`].
+fn activation_counts(
+    examples: &[ClassifierExample],
+    policy: &TakePolicy,
+) -> std::collections::HashMap<EventType, i64> {
+    let mut counts = std::collections::HashMap::new();
+    for class in EventType::ALL {
+        let mut positives: Vec<&ClassifierExample> = examples
+            .iter()
+            .filter(|e| e.enrollment.class == class && !e.enrollment.is_negative)
+            .collect();
+        let Some(first) = positives.first() else {
+            continue;
+        };
+        // As in the matcher, which counts only examples sized like the first.
+        let dimension = first.enrollment.embedding.len();
+        positives.retain(|e| e.enrollment.embedding.len() == dimension);
+        let takes: Vec<Take<'_>> = positives
+            .iter()
+            .filter_map(|e| {
+                Some(Take {
+                    uuid: e.guided_uuid.as_deref()?,
+                    embedding: &e.enrollment.embedding,
+                    peak_snr_db: e.peak_snr_db,
+                })
+            })
+            .collect();
+        let count = positives.len() - takes.len() + independent_takes(&takes, policy);
+        counts.insert(class, count as i64);
+    }
+    counts
 }
 
 /// Outcome of removing one physical enrollment row.
@@ -1762,8 +1818,23 @@ impl Store {
     /// Add an enrollment with full provenance. Generates the uuid that keys it
     /// against the PHR.
     pub fn add_enrollment_full(&self, insert: EnrollmentInsert<'_>) -> Result<i64> {
+        Self::insert_enrollment(&self.conn, insert)
+    }
+
+    /// Add an enrollment in place of the live row `replaced`, atomically: the
+    /// old row goes the way [`Store::delete_enrollment`] would send it, and is
+    /// kept if the new one cannot be stored.
+    pub fn replace_enrollment(&self, replaced: i64, insert: EnrollmentInsert<'_>) -> Result<i64> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        Self::remove_enrollment(&tx, replaced)?;
+        let id = Self::insert_enrollment(&tx, insert)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    fn insert_enrollment(conn: &Connection, insert: EnrollmentInsert<'_>) -> Result<i64> {
         let uuid = uuid::Uuid::new_v4();
-        self.conn.execute(
+        conn.execute(
             "INSERT INTO enrollment_examples
                 (uuid, class, embedding, is_negative, created_at, similarity, separation,
                  peak_dbfs, model_version, source_event_uuid, negative_scoped, peak_snr_db,
@@ -1785,7 +1856,7 @@ impl Store {
                 insert.capture_device_id,
             ],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        Ok(conn.last_insert_rowid())
     }
 
     /// All live enrollments, embeddings included. Rows with an unknown class are
@@ -1840,9 +1911,18 @@ impl Store {
     /// examples derived from canonical event feedback. Legacy physical rows
     /// carrying `source_event_uuid` never participate.
     pub fn classifier_enrollments(&self) -> Result<Vec<Enrollment>> {
+        Ok(self
+            .classifier_examples()?
+            .into_iter()
+            .map(|example| example.enrollment)
+            .collect())
+    }
+
+    fn classifier_examples(&self) -> Result<Vec<ClassifierExample>> {
         let mut stmt = self.conn.prepare(
-            "SELECT class, embedding, is_negative, negative_scoped FROM (
-                SELECT class, embedding, is_negative, negative_scoped, id AS ordering
+            "SELECT class, embedding, is_negative, negative_scoped, uuid, peak_snr_db FROM (
+                SELECT class, embedding, is_negative, negative_scoped, uuid, peak_snr_db,
+                       id AS ordering
                   FROM enrollment_examples
                  WHERE deleted = 0 AND source_event_uuid IS NULL
                 UNION ALL
@@ -1850,7 +1930,7 @@ impl Store {
                            WHEN 'corrected' THEN feedback.target_class
                            ELSE events.event_type
                        END,
-                       feedback.embedding, 0, 0,
+                       feedback.embedding, 0, 0, NULL, NULL,
                        1000000000000 + events.rowid * 2
                   FROM event_feedback feedback
                   JOIN events ON events.uuid = feedback.event_uuid
@@ -1858,7 +1938,7 @@ impl Store {
                    AND feedback.state IN ('confirmed', 'corrected')
                 UNION ALL
                 SELECT events.event_type, feedback.embedding, 1,
-                       CASE feedback.state WHEN 'corrected' THEN 1 ELSE 0 END,
+                       CASE feedback.state WHEN 'corrected' THEN 1 ELSE 0 END, NULL, NULL,
                        1000000000001 + events.rowid * 2
                   FROM event_feedback feedback
                   JOIN events ON events.uuid = feedback.event_uuid
@@ -1875,11 +1955,15 @@ impl Store {
             };
             let is_negative = row.get::<_, i64>(2)? != 0;
             let negative_scoped = row.get::<_, i64>(3)? != 0;
-            Ok(Some(Enrollment {
-                class,
-                embedding: blob_to_f32(&blob),
-                is_negative,
-                negative_scoped,
+            Ok(Some(ClassifierExample {
+                enrollment: Enrollment {
+                    class,
+                    embedding: blob_to_f32(&blob),
+                    is_negative,
+                    negative_scoped,
+                },
+                guided_uuid: row.get(4)?,
+                peak_snr_db: row.get(5)?,
             }))
         })?;
         Ok(rows
@@ -1889,18 +1973,90 @@ impl Store {
             .collect())
     }
 
-    /// Positive matcher examples per class, including virtual feedback-derived
-    /// positives and excluding obsolete physical source rows.
+    /// Positive examples per class that count toward activation, including
+    /// virtual feedback-derived positives and excluding obsolete physical source
+    /// rows. Near-duplicate guided takes count once — see
+    /// [`independent_takes`]. Exactly what [`Store::prototype_matcher`] uses.
     pub fn classifier_enrollment_counts(
         &self,
     ) -> Result<std::collections::HashMap<EventType, i64>> {
-        let mut counts = std::collections::HashMap::new();
-        for enrollment in self.classifier_enrollments()? {
-            if !enrollment.is_negative {
-                *counts.entry(enrollment.class).or_insert(0) += 1;
-            }
+        Ok(activation_counts(
+            &self.classifier_examples()?,
+            &self.take_policy()?,
+        ))
+    }
+
+    /// The personalized matcher over everything taught so far, or `None` when
+    /// that is nothing.
+    pub fn prototype_matcher(
+        &self,
+        sim_threshold: f32,
+        negative_margin: f32,
+    ) -> Result<Option<PrototypeMatcher>> {
+        let examples = self.classifier_examples()?;
+        if examples.is_empty() {
+            return Ok(None);
         }
-        Ok(counts)
+        let counts = activation_counts(&examples, &self.take_policy()?);
+        let enrollments: Vec<Enrollment> = examples.into_iter().map(|e| e.enrollment).collect();
+        Ok(Some(
+            PrototypeMatcher::from_enrollments(&enrollments, sim_threshold, negative_margin)
+                .with_example_counts(&counts),
+        ))
+    }
+
+    /// Near-duplicate and size limits for guided takes, from settings rows.
+    pub fn take_policy(&self) -> Result<TakePolicy> {
+        let mut rows = std::collections::HashMap::new();
+        for key in [
+            TEACH_DUPLICATE_SIMILARITY,
+            TEACH_DUPLICATE_SNR_DB,
+            TEACH_MAX_TAKES_PER_CLASS,
+        ] {
+            rows.insert(key, self.setting_get(key)?);
+        }
+        Ok(TakePolicy::from_settings(|key| rows.get(key)?.clone()))
+    }
+
+    /// Live guided Teach takes of one class, oldest first.
+    pub fn guided_takes(&self, class: EventType) -> Result<Vec<StoredEnrollment>> {
+        let mut takes = self.enrollments()?;
+        takes.retain(|stored| {
+            stored.enrollment.class == class
+                && !stored.enrollment.is_negative
+                && stored.source_event_uuid.is_none()
+        });
+        Ok(takes)
+    }
+
+    /// The guided take that `embedding` nearly repeats, if any, and how similar
+    /// the two are.
+    pub fn near_duplicate_take(
+        &self,
+        class: EventType,
+        embedding: &[f32],
+        peak_snr_db: Option<f32>,
+    ) -> Result<Option<(StoredEnrollment, f32)>> {
+        let mut takes = self.guided_takes(class)?;
+        let candidate = Take {
+            uuid: &[],
+            embedding,
+            peak_snr_db,
+        };
+        let compared: Vec<Take<'_>> = takes.iter().map(StoredEnrollment::as_take).collect();
+        let nearest = nearest_duplicate(&compared, candidate, &self.take_policy()?);
+        Ok(nearest.map(|(index, similarity)| (takes.swap_remove(index), similarity)))
+    }
+
+    /// Changes whenever the database does, through this connection or another,
+    /// so a caller can tell that something it derived may be stale.
+    pub fn change_stamp(&self) -> Result<(i64, i64)> {
+        Ok((
+            self.conn
+                .query_row("PRAGMA data_version", [], |row| row.get(0))?,
+            self.conn
+                .query_row("SELECT total_changes()", [], |row| row.get(0))?,
+        ))
     }
 
     /// Whether `id` names a live guided Teach take — the same filter
@@ -2033,21 +2189,26 @@ impl Store {
     /// server has seen become tombstones so the removal can be propagated.
     pub fn delete_enrollment(&self, id: i64) -> Result<EnrollmentDeletion> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let deleted = tx.execute(
+        let removed = Self::remove_enrollment(&tx, id)?;
+        let sync_required = Self::enrollment_tombstone_pending(&tx, id)?;
+        tx.commit()?;
+        Ok(EnrollmentDeletion {
+            removed,
+            sync_required,
+        })
+    }
+
+    fn remove_enrollment(conn: &Connection, id: i64) -> Result<bool> {
+        let deleted = conn.execute(
             "DELETE FROM enrollment_examples WHERE id = ?1 AND synced_at IS NULL",
             params![id],
         )?;
-        let tombstoned = tx.execute(
+        let tombstoned = conn.execute(
             "UPDATE enrollment_examples SET deleted = 1
               WHERE id = ?1 AND synced_at IS NOT NULL AND deleted = 0",
             params![id],
         )?;
-        let sync_required = Self::enrollment_tombstone_pending(&tx, id)?;
-        tx.commit()?;
-        Ok(EnrollmentDeletion {
-            removed: deleted > 0 || tombstoned > 0,
-            sync_required,
-        })
+        Ok(deleted > 0 || tombstoned > 0)
     }
 
     /// Whether a tombstoned enrollment row still owes the PHR a deletion.

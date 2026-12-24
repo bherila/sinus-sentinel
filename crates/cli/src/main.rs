@@ -14,7 +14,6 @@ use std::process::ExitCode;
 
 use sinus_core::audio::{write_wav_16k_mono, AudioSource, BufferedAudioSource};
 use sinus_core::classify::embed::{BandHeuristicEmbedder, Embedder, WindowFeatures};
-use sinus_core::classify::proto::PrototypeMatcher;
 use sinus_core::gate::GateConfig;
 use sinus_core::mel::{loudest_patch, MelPatch};
 use sinus_core::pipeline::{Pipeline, PipelineConfig, PipelineResult, StreamingPipeline};
@@ -136,13 +135,11 @@ fn build_pipeline(
     let mut pipeline = Pipeline::new(PipelineConfig::default(), build_embedder(model_path)?);
     if let Some(path) = enrollments_path {
         let store = Store::open(path).map_err(|e| format!("open enrollments {path:?}: {e}"))?;
-        let enrollments = store.classifier_enrollments().map_err(|e| e.to_string())?;
-        if !enrollments.is_empty() {
-            pipeline = pipeline.with_prototypes(PrototypeMatcher::from_enrollments(
-                &enrollments,
-                PROTOTYPE_SIM_THRESHOLD,
-                PROTOTYPE_NEGATIVE_MARGIN,
-            ));
+        let matcher = store
+            .prototype_matcher(PROTOTYPE_SIM_THRESHOLD, PROTOTYPE_NEGATIVE_MARGIN)
+            .map_err(|e| e.to_string())?;
+        if let Some(matcher) = matcher {
+            pipeline = pipeline.with_prototypes(matcher);
         }
     }
     Ok(pipeline)
@@ -279,6 +276,22 @@ fn cmd_enroll(args: &[String]) -> Result<(), String> {
 
     let store = Store::open(&db_path).map_err(|e| format!("open {db_path:?}: {e}"))?;
     let features = embedder.embed(&patch, true).map_err(|e| e.to_string())?;
+    // Nothing here can ask the user, so say so and let the example count once.
+    let duplicate = if is_negative {
+        None
+    } else {
+        store
+            .near_duplicate_take(class, &features.embedding, None)
+            .map_err(|e| e.to_string())?
+    };
+    if let Some((earlier, similarity)) = duplicate {
+        eprintln!(
+            "warning: nearly identical (similarity {similarity:.3}) to the {} take saved {}; \
+             the two count as one example",
+            class.as_str(),
+            earlier.created_at
+        );
+    }
     store
         .add_enrollment(class, &features.embedding, is_negative)
         .map_err(|e| e.to_string())?;
