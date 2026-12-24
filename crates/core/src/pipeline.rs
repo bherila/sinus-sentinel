@@ -672,8 +672,7 @@ impl<E: Embedder> Pipeline<E> {
                 // label. The veto is scoped to the class it was reported
                 // against, so recharacterizing a sound suppresses only the wrong
                 // label and leaves the corrected one free to fire.
-                let hit =
-                    hit.filter(|candidate| !self.vetoes(&features.embedding, candidate.event_type));
+                let hit = hit.filter(|candidate| !self.vetoes(&features.embedding, candidate));
 
                 // Loudness comes last, and only when something is already going
                 // to fire: it can swap the winner for another class that passed
@@ -751,12 +750,12 @@ impl<E: Embedder> Pipeline<E> {
         Ok(())
     }
 
-    /// Whether a reported false positive keeps this class from firing on this
+    /// Whether a reported false positive keeps this hit from firing on this
     /// sound.
-    fn vetoes(&self, embedding: &[f32], class: EventType) -> bool {
+    fn vetoes(&self, embedding: &[f32], hit: &WindowHit) -> bool {
         self.proto
             .as_ref()
-            .is_some_and(|matcher| matcher.vetoes(embedding, class))
+            .is_some_and(|matcher| matcher.vetoes(embedding, hit.event_type, hit.confidence))
     }
 
     /// Rank `baseline` against every other class that passed the same gates on
@@ -786,7 +785,7 @@ impl<E: Embedder> Pipeline<E> {
                 .collect(),
             _ => self.decision.eligible(scores).collect(),
         };
-        rivals.retain(|rival| !self.vetoes(embedding, rival.event_type));
+        rivals.retain(|rival| !self.vetoes(embedding, rival));
 
         let no_profiles = LoudnessProfiles::default();
         loudness::rank(
@@ -1299,6 +1298,79 @@ mod tests {
         assert!(result.events.is_empty());
     }
 
+    /// Reports the next of a list of native scores for each analyzed window, and
+    /// an embedding naming the window.
+    struct Labels {
+        windows: Vec<(EventType, f32)>,
+        next: std::cell::Cell<usize>,
+    }
+
+    impl Embedder for Labels {
+        fn embed(&self, _: &MelPatch, energy_peak: bool) -> Result<WindowFeatures> {
+            let n = self.next.replace(self.next.get() + 1);
+            let map = AudiosetMap::default();
+            let mut scores = vec![0.0; crate::classify::embed::AUDIOSET_CLASSES];
+            if let Some(&(class, score)) = self.windows.get(n) {
+                let index = match class {
+                    EventType::Cough => map.cough,
+                    EventType::Sneeze => map.sneeze,
+                    other => panic!("{other:?} is not scripted"),
+                };
+                scores[index] = score;
+            }
+            Ok(WindowFeatures {
+                audioset_scores: Some(scores),
+                embedding: vec![n as f32],
+                energy_peak,
+            })
+        }
+
+        fn model_version(&self) -> String {
+            "labels".to_string()
+        }
+    }
+
+    /// One sound that the backbone wavers over is one event, with the retained
+    /// embedding of a window that fired its class, however the samples arrive.
+    #[test]
+    fn a_sound_with_wavering_labels_is_one_event() {
+        use EventType::{Cough, Sneeze};
+        let signal = synth::sine(16_000 * 5, 16_000, 300.0, 0.5);
+        let embedder = || Labels {
+            windows: vec![
+                (Sneeze, 0.8),
+                (Cough, 0.5),
+                (Cough, 0.7),
+                (Sneeze, 0.35),
+                (Cough, 0.0), // silent, so the next window starts another sound
+                (Cough, 0.0),
+                (Cough, 0.0),
+                (Sneeze, 0.6),
+                (Cough, 0.5),
+            ],
+            next: Default::default(),
+        };
+        let batch = Pipeline::new(PipelineConfig::default(), embedder())
+            .process(&signal)
+            .unwrap()
+            .events;
+        let found: Vec<_> = batch
+            .iter()
+            .map(|e| (e.event_type, e.start_ms, e.end_ms, e.embedding[0]))
+            .collect();
+        assert_eq!(found, [(Cough, 0, 1500, 2.0), (Sneeze, 3500, 4000, 7.0)]);
+
+        for chunk in [1, 777, 8_000, 16_001] {
+            let mut streaming = StreamingPipeline::new(PipelineConfig::default(), embedder());
+            let mut events = Vec::new();
+            for samples in signal.chunks(chunk) {
+                events.extend(streaming.push(samples).unwrap());
+            }
+            events.extend(streaming.flush().unwrap());
+            assert_eq!(events, batch, "chunks of {chunk}");
+        }
+    }
+
     /// A negative enrolled from a reported false positive suppresses a *native*
     /// YAMNet detection of the same sound — not just personalized prototypes.
     #[test]
@@ -1340,6 +1412,45 @@ mod tests {
             .process(&signal)
             .unwrap();
         assert!(vetoed.events.is_empty(), "events: {:?}", vetoed.events);
+    }
+
+    /// Reports about another sound do not silence a native detection the user
+    /// has confirmed something nearer to, even one confirmation, which is too
+    /// few for the class to match by itself.
+    #[test]
+    fn a_confirmed_event_spares_similar_native_detections() {
+        let mut native_scores = vec![0.0; crate::classify::embed::AUDIOSET_CLASSES];
+        native_scores[AudiosetMap::default().cough] = 0.99;
+        let fires = |enrollments: &[Enrollment]| {
+            let embedder = MockEmbedder {
+                features: WindowFeatures {
+                    audioset_scores: Some(native_scores.clone()),
+                    embedding: vec![1.0, 0.0, 0.0],
+                    energy_peak: true,
+                },
+                version: "test".to_string(),
+            };
+            let signal = synth::sine(16_000 * 2, 16_000, 500.0, 0.8);
+            let events = Pipeline::new(PipelineConfig::default(), embedder)
+                .with_prototypes(PrototypeMatcher::from_enrollments(enrollments, 0.65, 0.05))
+                .process(&signal)
+                .unwrap()
+                .events;
+            !events.is_empty()
+        };
+        let report = Enrollment {
+            class: EventType::Cough,
+            embedding: vec![0.92, 0.39, 0.0],
+            is_negative: true,
+            negative_scoped: false,
+        };
+        let confirmed = Enrollment {
+            embedding: vec![0.95, 0.0, 0.31],
+            is_negative: false,
+            ..report.clone()
+        };
+        assert!(!fires(std::slice::from_ref(&report)));
+        assert!(fires(&[report, confirmed]));
     }
 
     /// Build a rich signal: quiet-converge → cough-band burst → quiet → a second
@@ -1553,9 +1664,7 @@ mod tests {
             }
             signal
         };
-        // Flush drains a HashMap, so order simultaneous closes before comparing.
-        let bits = |mut events: Vec<DetectedEvent>| {
-            events.sort_by_key(|e| (e.start_ms, e.event_type.as_str()));
+        let bits = |events: Vec<DetectedEvent>| {
             events
                 .into_iter()
                 .map(|e| {

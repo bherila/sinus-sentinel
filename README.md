@@ -148,7 +148,7 @@ I/O path exists at all.
 - **✕ Report false positive** on any recent event stops it counting — here and
   in the PHR — and enrolls the sound's embedding as a negative for the class
   that fired, so the detector stops applying that label to near-identical
-  sounds. The event is flagged rather than deleted: the record that the
+  sounds, except ones closer still to a sound you confirmed or taught. The event is flagged rather than deleted: the record that the
   classifier got something wrong is worth keeping, and **↺** undoes it. Learned
   suppressions are listed in Teach mode and can be forgotten there.
 - **Recharacterize** an event (the **…** picker beside it) if you know what the
