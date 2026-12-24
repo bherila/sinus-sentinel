@@ -70,6 +70,36 @@ it into the app bundle. Without it, `PreviewModelRunner` returns neutral,
 correctly shaped values so the UI and capture lifecycle can run without false
 detections.
 
+## Reporting a missed sound
+
+**I just made a sound**, under the monitoring card and in the menu bar, is for a
+sound that was not logged. Pick its type within about ten seconds. The app finds the
+sound in what it has just analysed, logs it as a confirmed event and learns from it;
+the third example of a type switches its personal detection on. If the detector had
+logged the sound after all, that event is confirmed or corrected instead. The answer
+says which, and at what time, with an **Undo** that removes an event the report
+created. If nothing loud enough was heard, or only speech, nothing is logged.
+
+The control is disabled, and says why, while the microphone is off for any reason,
+during a Teach take, and without the YAMNet model. Choosing a type closes the menu-bar
+menu, so there the answer appears the next time it opens. `sinus_app::missed` makes
+every decision and words the answer; `MissedSoundModel` asks, waits and shows it. No
+audio is kept for this: see [the spec](../../docs/SPEC.md), §4.1.
+
+## Fixing older events
+
+The Recent list covers five minutes. To confirm, report, correct or undo anything
+older, open its day: tap it in the 7-day chart, or use **Browse by Day** (⌘D)
+beside the Events heading, which starts at today and is the way in from the
+keyboard and VoiceOver. ⌘← and ⌘→ move between days, and the list can be narrowed
+to one type.
+
+`AppleEngine::day_events` decides what is listed; `HistoryModel` holds the open day
+and `DayEventsView` renders it. Days start where the chart's do, at the current
+UTC offset. Reported events stay listed, struck through, and an event corrected
+from a filtered list stays on it until the day or the filter changes. At most 200
+events load at a time; past that the list says how many there are and offers more.
+
 ## One app per machine
 
 The SwiftUI app and the menu-bar app share one database, so only one may run at a

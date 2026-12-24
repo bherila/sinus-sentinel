@@ -32,12 +32,16 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 24) {
                 monitoringCard
 
+                MissedSoundView()
+
                 todaySection
 
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Last 7 days")
                         .font(.title2.bold())
-                    HistoryChartView(snapshot: host.history.snapshot)
+                    HistoryChartView(snapshot: host.history.snapshot) { date in
+                        host.history.openDay(date)
+                    }
                 }
 
                 RecentEventsView()
@@ -45,6 +49,14 @@ struct ContentView: View {
             .padding()
         }
         .navigationTitle("Sinus Sentinel")
+        .navigationDestination(
+            isPresented: Binding(
+                get: { host.history.isDayOpen },
+                set: { if !$0 { host.history.closeDay() } }
+            )
+        ) {
+            DayEventsView()
+        }
         .alert(
             "Sinus Sentinel",
             isPresented: Binding(

@@ -9,8 +9,8 @@
 
 use std::collections::HashMap;
 
-use crate::mel::PATCH_SAMPLES;
-use crate::types::{DecisionUncertainty, EventType, WindowLoudness, SAMPLE_RATE};
+use crate::pipeline::WINDOW_MS;
+use crate::types::{DecisionUncertainty, EventType, WindowLoudness};
 
 /// Sessionizer tuning (SPEC §4.1 ⑤).
 #[derive(Debug, Clone)]
@@ -46,7 +46,7 @@ impl Default for SessionConfig {
         SessionConfig {
             merge_gap_ms: 1_500,
             window_ms: 500,
-            window_audio_ms: (PATCH_SAMPLES * 1000 / SAMPLE_RATE as usize) as i64,
+            window_audio_ms: WINDOW_MS,
             max_pending_ms: 30_000,
             peak_min_gap_ms: 150,
             cooldowns_ms,
@@ -331,6 +331,8 @@ pub struct Sessionizer {
     pending: Vec<WindowObservation>,
     open: HashMap<EventType, OpenSession>,
     cooldown_until: HashMap<EventType, i64>,
+    /// Windows beginning before this hear a sound already accounted for.
+    held_until: i64,
 }
 
 impl Sessionizer {
@@ -340,6 +342,7 @@ impl Sessionizer {
             pending: Vec::new(),
             open: HashMap::new(),
             cooldown_until: HashMap::new(),
+            held_until: i64::MIN,
         }
     }
 
@@ -370,29 +373,59 @@ impl Sessionizer {
         event
     }
 
-    /// Close every open session `ready` selects, earliest first.
+    /// Close every open session `ready` selects, in the order they ended: the
+    /// order they come out in if [`close_stale`](Self::close_stale) is called
+    /// often enough to close them one at a time.
     fn close_where(&mut self, ready: impl Fn(&OpenSession) -> bool, out: &mut Vec<DetectedEvent>) {
         let mut closing: Vec<(i64, i64, EventType)> = self
             .open
             .iter()
             .filter(|(_, s)| ready(s))
-            .map(|(&et, s)| (s.start_ms, s.last_ms, et))
+            .map(|(&et, s)| (s.last_ms, s.start_ms, et))
             .collect();
-        closing.sort_by_key(|&(start_ms, last_ms, et)| (start_ms, last_ms, et.as_str()));
+        closing.sort_by_key(|&(last_ms, start_ms, et)| (last_ms, start_ms, et.as_str()));
         for (_, _, et) in closing {
             let event = self.close(et);
             out.push(event);
         }
     }
 
-    /// Close any open sessions whose last window is older than `now - merge_gap`.
-    fn close_stale(&mut self, now_ms: i64, out: &mut Vec<DetectedEvent>) {
+    /// Close the sessions that a sound starting at `start_ms` is too late to join.
+    fn close_before(&mut self, start_ms: i64, out: &mut Vec<DetectedEvent>) {
         let merge_gap_ms = self.cfg.merge_gap_ms;
-        self.close_where(|s| s.last_ms + merge_gap_ms < now_ms, out);
+        self.close_where(|s| s.last_ms + merge_gap_ms < start_ms, out);
     }
 
-    /// Settle the pending run and add its sounds to their sessions.
-    fn settle_pending(&mut self, out: &mut Vec<DetectedEvent>) {
+    /// Close the sessions that no window from `now_ms` on can extend. Without it a
+    /// session only closes when the next detection arrives, however long that takes.
+    ///
+    /// While a run of windows can still grow, nothing closes: what the run is
+    /// called, and so which session it extends, is not known yet.
+    pub fn close_stale(&mut self, now_ms: i64) -> Vec<DetectedEvent> {
+        let mut out = Vec::new();
+        if let Some(last) = self.pending.last() {
+            if now_ms - last.timestamp_ms < self.cfg.window_audio_ms {
+                return out;
+            }
+            self.settle_pending(&mut out);
+        }
+        self.close_before(now_ms, &mut out);
+        out
+    }
+
+    /// Ignore windows that begin before `until_ms`, whatever they fire, and sounds
+    /// of `et` until its usual cooldown after `from_ms` is over.
+    pub fn hold(&mut self, et: EventType, from_ms: i64, until_ms: i64) {
+        self.held_until = self.held_until.max(until_ms);
+        let until = from_ms + self.cfg.cooldown(et);
+        let current = self.cooldown_until.entry(et).or_insert(until);
+        *current = (*current).max(until);
+    }
+
+    /// Settle the pending run and add its sounds to their sessions. Whether the
+    /// last of them joined one, rather than being dropped by a cooldown.
+    fn settle_pending(&mut self, out: &mut Vec<DetectedEvent>) -> bool {
+        let mut logged = false;
         let mut sounds = Vec::new();
         Sound::settle(
             std::mem::take(&mut self.pending),
@@ -401,7 +434,7 @@ impl Sessionizer {
         );
         for Sound { label, windows } in sounds {
             let start_ms = windows[0].timestamp_ms;
-            self.close_stale(start_ms, out);
+            self.close_before(start_ms, out);
 
             // A sound that starts while its class is cooling down is dropped
             // whole. Its tail must not fire when the cooldown runs out halfway,
@@ -410,7 +443,8 @@ impl Sessionizer {
                 .cooldown_until
                 .get(&label)
                 .is_some_and(|&until| start_ms < until);
-            if cooling && !self.open.contains_key(&label) {
+            logged = !cooling || self.open.contains_key(&label);
+            if !logged {
                 continue;
             }
             let session = self
@@ -421,32 +455,35 @@ impl Sessionizer {
                 session.absorb(window, label, self.cfg.peak_min_gap_ms);
             }
         }
+        logged
     }
 
     /// Feed one observation; returns any events that closed as a result.
     pub fn observe(&mut self, obs: WindowObservation) -> Vec<DetectedEvent> {
-        let mut out = Vec::new();
-        let now_ms = obs.timestamp_ms;
-        if let (Some(first), Some(last)) = (self.pending.first(), self.pending.last()) {
-            let shares_audio = now_ms - last.timestamp_ms < self.cfg.window_audio_ms;
-            let has_room = now_ms - first.timestamp_ms < self.cfg.max_pending_ms;
-            if !(shares_audio && has_room) {
+        let mut out = self.close_stale(obs.timestamp_ms);
+        if obs.timestamp_ms < self.held_until {
+            return out;
+        }
+        if let Some(first) = self.pending.first() {
+            if obs.timestamp_ms - first.timestamp_ms >= self.cfg.max_pending_ms {
                 self.settle_pending(&mut out);
             }
-        }
-        // Only at the start of a run: a session the run may yet extend must not
-        // go stale while the run is still being heard.
-        if self.pending.is_empty() {
-            self.close_stale(now_ms, &mut out);
         }
         self.pending.push(obs);
         out
     }
 
-    /// Close all still-open sessions (call at end of stream / gate close).
+    /// Close all still-open sessions (call at end of stream / gate close). If the
+    /// stream goes on, windows that share audio with the last one are ignored:
+    /// their sound has just been logged.
     pub fn flush(&mut self) -> Vec<DetectedEvent> {
         let mut out = Vec::new();
-        self.settle_pending(&mut out);
+        let last_ms = self.pending.last().map(|w| w.timestamp_ms);
+        let logged = self.settle_pending(&mut out);
+        if let Some(last_ms) = last_ms.filter(|_| logged) {
+            let heard_until = last_ms + self.cfg.window_audio_ms;
+            self.held_until = self.held_until.max(heard_until);
+        }
         self.close_where(|_| true, &mut out);
         out
     }
@@ -466,6 +503,38 @@ mod tests {
             uncertainty: None,
             embedding: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_session_closes_once_nothing_can_extend_it() {
+        let mut s = Sessionizer::with_defaults();
+        s.observe(obs(EventType::Cough, 0, 0.4, false));
+        assert!(s.close_stale(1_500).is_empty(), "a window now would merge");
+        let events = s.close_stale(1_501);
+        assert_eq!(events.len(), 1);
+        assert!(s.flush().is_empty());
+    }
+
+    #[test]
+    fn a_hold_covers_every_class_briefly_and_its_own_for_the_cooldown() {
+        let mut s = Sessionizer::with_defaults();
+        s.hold(EventType::Hawk, 1_000, 1_975);
+        for (class, at, held) in [
+            (EventType::Cough, 1_500, true),
+            (EventType::Cough, 2_000, false),
+            (EventType::Hawk, 5_500, true),
+            (EventType::Hawk, 6_000, false),
+        ] {
+            s.observe(obs(class, at, 0.9, false));
+            assert_eq!(s.flush().is_empty(), held, "{class:?} at {at}");
+        }
+
+        // It never shortens a cooldown already running.
+        let mut s = Sessionizer::with_defaults();
+        s.hold(EventType::NoseBlow, 0, 975);
+        s.hold(EventType::Cough, 1_000, 1_975);
+        s.observe(obs(EventType::NoseBlow, 9_500, 0.9, false));
+        assert!(s.flush().is_empty());
     }
 
     #[test]
@@ -634,17 +703,29 @@ mod tests {
     }
 
     /// The events that windows of `(class, start, confidence)` become, each with
-    /// a peak, a level and an embedding naming its start.
+    /// a peak, a level and an embedding naming its start. The pipeline also tells
+    /// the sessionizer the time at every window, fired or not, which may only
+    /// change how early an event comes out.
     fn replay(windows: &[(EventType, i64, f32)]) -> Vec<DetectedEvent> {
-        let mut s = Sessionizer::with_defaults();
-        let mut events = Vec::new();
-        for &(et, t, confidence) in windows {
-            let mut window = obs(et, t, confidence, true);
-            window.embedding = vec![t as f32];
-            window.levels = Some(levels(-20.0 - t as f32 / 1000.0, -30.0, -60.0));
-            events.extend(s.observe(window));
-        }
-        events.extend(s.flush());
+        let run = |clock: bool| {
+            let mut s = Sessionizer::with_defaults();
+            let mut events = Vec::new();
+            let mut now = 0;
+            for &(et, t, confidence) in windows {
+                while clock && now <= t {
+                    events.extend(s.close_stale(now));
+                    now += 500;
+                }
+                let mut window = obs(et, t, confidence, true);
+                window.embedding = vec![t as f32];
+                window.levels = Some(levels(-20.0 - t as f32 / 1000.0, -30.0, -60.0));
+                events.extend(s.observe(window));
+            }
+            events.extend(s.flush());
+            events
+        };
+        let events = run(false);
+        assert_eq!(run(true), events, "{windows:?}");
         events
     }
 
@@ -790,8 +871,8 @@ mod tests {
         assert_eq!(spans(&closed), [(Cough, 0, 499_500)]);
     }
 
-    /// Sessions that close together come out in the order they started, not in
-    /// the order of a hash map.
+    /// Sessions that close together come out in the order they ended, not in the
+    /// order of a hash map.
     #[test]
     fn simultaneous_closes_come_out_in_time_order() {
         let windows = [
@@ -820,6 +901,98 @@ mod tests {
         }
     }
 
+    /// The clock closes a cough's session while a run that began under another
+    /// label is still pending. The two overlap in time but not in audio, and the
+    /// run's own windows of both classes are still one event.
+    #[test]
+    fn one_class_closing_early_does_not_split_an_overlapping_run() {
+        let mut s = Sessionizer::with_defaults();
+        s.observe(obs(Cough, 0, 0.9, true));
+        // No window at 500: the next one starts a run of its own.
+        for (et, t) in [
+            (Sneeze, 1000),
+            (Cough, 1500),
+            (Sneeze, 2000),
+            (Sneeze, 2500),
+        ] {
+            assert!(
+                s.close_stale(t).is_empty(),
+                "the run may yet extend the cough"
+            );
+            assert!(s.observe(obs(et, t, 0.5, true)).is_empty());
+        }
+        assert!(s.close_stale(3000).is_empty(), "shares audio with 2500");
+        // Settled: the sneeze took the run, so the cough ended at 0.
+        assert_eq!(spans(&s.close_stale(3500)), [(Cough, 0, 0)]);
+        assert!(s.close_stale(4000).is_empty());
+        assert_eq!(spans(&s.close_stale(4500)), [(Sneeze, 1000, 2500)]);
+        assert!(s.flush().is_empty());
+    }
+
+    /// However labels, gaps and scores fall, telling the sessionizer the time
+    /// changes no event, no window is counted twice, and no two events rest on
+    /// windows that share audio.
+    #[test]
+    fn the_clock_never_changes_what_is_logged() {
+        let mut state = 7u64;
+        let mut below = |n: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) % n
+        };
+        let mut several = 0;
+        for _ in 0..2_000 {
+            let mut windows = Vec::new();
+            for i in 0..24 {
+                if below(3) > 0 {
+                    let class = [Cough, Sneeze, Sniffle, Hawk][below(4) as usize];
+                    windows.push((class, i * 500, 0.3 + below(60) as f32 / 100.0));
+                }
+            }
+            let events = replay(&windows);
+            several += usize::from(events.len() > 2);
+            let bursts: i64 = events.iter().map(|e| e.burst_count).sum();
+            assert!(bursts <= windows.len() as i64);
+            for (i, a) in events.iter().enumerate() {
+                let retained = (a.event_type, a.embedding[0] as i64, a.confidence);
+                assert!(windows.contains(&retained), "{a:?}");
+                for b in &events[i + 1..] {
+                    let apart = (a.embedding[0] - b.embedding[0]).abs();
+                    assert!(apart >= 975.0, "{a:?} and {b:?}");
+                }
+            }
+        }
+        assert!(several > 500, "{several}");
+    }
+
+    /// Closing early, as looking for a missed sound does, must not let the rest
+    /// of the sound become a second event under either label.
+    #[test]
+    fn a_sound_cut_short_by_a_flush_is_not_logged_again() {
+        let mut s = Sessionizer::with_defaults();
+        s.observe(obs(Sneeze, 0, 0.3, true));
+        s.observe(obs(Cough, 500, 0.8, true));
+        assert_eq!(spans(&s.flush()), [(Cough, 0, 500)], "spans both windows");
+        s.observe(obs(Sneeze, 1000, 0.7, true));
+        assert!(s.flush().is_empty(), "the same sound's tail");
+        // What shares no audio with it is heard again.
+        s.observe(obs(Sneeze, 1500, 0.7, true));
+        assert_eq!(spans(&s.flush()), [(Sneeze, 1500, 1500)]);
+    }
+
+    /// A hold only ignores the windows it covers. A new sound that begins before
+    /// they end is logged from where it is clear of them.
+    #[test]
+    fn a_hold_does_not_swallow_the_sound_after_it() {
+        let mut s = Sessionizer::with_defaults();
+        s.hold(Hawk, 1000, 1975);
+        for t in [1500, 2000, 2500] {
+            s.observe(obs(Cough, t, 0.9, true));
+        }
+        assert_eq!(spans(&s.flush()), [(Cough, 2000, 2500)]);
+    }
+
     /// Different classes far enough apart to share no audio still interleave.
     #[test]
     fn interleaved_classes_form_separate_sessions() {
@@ -837,6 +1010,6 @@ mod tests {
             s.observe(obs(et, t, 0.6, true));
         }
         let events = s.flush();
-        assert_eq!(spans(&events), [(Cough, 0, 2000), (Sniffle, 1000, 1000)]);
+        assert_eq!(spans(&events), [(Sniffle, 1000, 1000), (Cough, 0, 2000)]);
     }
 }

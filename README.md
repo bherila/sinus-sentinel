@@ -138,6 +138,9 @@ I/O path exists at all.
   dB over the room. While a sound is being analyzed a
   **🔊 heard something** line appears, so the app is not silent during the
   second or two before a classification lands.
+- **Browse by Day** (SwiftUI app) lists every event of one day, to confirm, report
+  or correct ones that are no longer recent. Selecting a day in the trend chart
+  opens it too.
 - **Needs review** lists the past week's detections the app was least sure of,
   the most uncertain first, with what else each could have been. Confirm, report
   or correct one and it leaves the list; **Undo** puts it back. Events recorded

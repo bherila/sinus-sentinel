@@ -11,14 +11,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use sinus_app::instance::InstanceGuard;
 use sinus_app::monitor::{MonitoringConfig, MonitoringEngine};
 use sinus_app::sync::{FlushPolicy, SyncDriver, TickInput};
 use sinus_core::classify::embed::{Embedder, WindowFeatures, AUDIOSET_CLASSES, EMBED_DIM};
 use sinus_core::error::{Error as CoreError, Result as CoreResult};
 use sinus_core::mel::MelPatch;
-use sinus_core::store::Store;
+use sinus_core::store::{EventWithSyncStatus, Store};
 use sinus_core::token::TokenStore;
 use sinus_core::types::{Event, EventType, Source};
 use thiserror::Error;
@@ -338,6 +338,12 @@ impl From<Event> for AppleEvent {
     }
 }
 
+impl From<EventWithSyncStatus> for AppleEvent {
+    fn from(value: EventWithSyncStatus) -> Self {
+        Self::from_event_and_sync_status(value.event, value.synced, value.confirmed)
+    }
+}
+
 impl AppleEvent {
     fn from_event_and_sync_status(value: Event, synced: bool, confirmed: bool) -> Self {
         let event_type = value.effective_type().into();
@@ -401,6 +407,38 @@ pub struct HistorySnapshot {
     /// version of this internally (to stay finite moments after midnight); this
     /// field reports the real elapsed time, including a true zero.
     pub monitored_hours: f64,
+}
+
+/// Which events of a day `AppleEngine::day_events` lists.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct DayQuery {
+    /// A `DayBucket` or `DayEvents` date; `None` for today.
+    pub date_iso8601: Option<String>,
+    /// Only events currently labelled as this type; `None` for every type.
+    pub event_type: Option<AppleEventType>,
+    /// Uuids to list whatever their type, so that an event corrected from a
+    /// filtered list stays on it.
+    pub keep_uuids: Vec<String>,
+    /// Most events to return. Raise it to see more of a long day.
+    pub limit: u32,
+}
+
+/// One local day's events, newest first. Reported false positives are listed, so
+/// they can be undone; deleted events are not.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct DayEvents {
+    pub date_iso8601: String,
+    /// 0 for today, 1 for yesterday.
+    pub days_ago: u32,
+    /// `None` when nothing was recorded before this day.
+    pub previous_date_iso8601: Option<String>,
+    /// `None` when this is today.
+    pub next_date_iso8601: Option<String>,
+    pub events: Vec<AppleEvent>,
+    /// How many events matched, including any `limit` left out.
+    pub total: u64,
+    /// Whether `limit` left any out.
+    pub has_more: bool,
 }
 
 /// "-12 dBFS (+43 dB over room)", dropping whatever was not recorded; `None`
@@ -636,6 +674,9 @@ pub struct AppleFeedbackResult {
     /// The event as it now stands, so the caller can replace its row without refetching.
     pub event: AppleEvent,
     pub event_changed: bool,
+    /// The event is gone: undoing the user's own report of a missed sound takes the
+    /// whole report back. `event` is then as it was, and has no row any more.
+    pub event_removed: bool,
     pub classifier_changed: bool,
     pub sync_required: bool,
     pub effect: AppleTrainingEffect,
@@ -648,6 +689,63 @@ pub struct AppleBulkFeedbackResult {
     pub groups_changed: u32,
     pub classifier_changed: bool,
     pub sync_required: bool,
+}
+
+/// Where a report of a missed sound stands. Mirrors `sinus_app::missed::MissedReply`.
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum MissedSoundReply {
+    /// Audio from before the tap is still being analysed. Call `missed_sound_reply`
+    /// again after this long.
+    Listening {
+        retry_after_ms: u32,
+    },
+    Finished {
+        result: MissedSoundResult,
+    },
+}
+
+/// What a report of a missed sound, or undoing it, came to. Swift must use each
+/// bit directly rather than deriving it from the message.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct MissedSoundResult {
+    /// In the wording every shell uses.
+    pub message: String,
+    /// What to pass to `undo_missed_sound`. Nil when there is nothing to undo.
+    pub undo_event_uuid: Option<String>,
+    pub history_changed: bool,
+    pub training_changed: bool,
+    pub sync_required: bool,
+}
+
+impl From<sinus_app::missed::MissedReply> for MissedSoundReply {
+    fn from(value: sinus_app::missed::MissedReply) -> Self {
+        match value {
+            sinus_app::missed::MissedReply::Listening => Self::Listening {
+                retry_after_ms: sinus_app::missed::RETRY.as_millis() as u32,
+            },
+            sinus_app::missed::MissedReply::Finished(report) => Self::Finished {
+                result: MissedSoundResult {
+                    message: report.message(),
+                    undo_event_uuid: report.undo_uuid().map(str::to_string),
+                    history_changed: report.history_changed,
+                    training_changed: report.training_changed,
+                    sync_required: report.sync_required,
+                },
+            },
+        }
+    }
+}
+
+impl From<sinus_app::missed::MissedUndo> for MissedSoundResult {
+    fn from(value: sinus_app::missed::MissedUndo) -> Self {
+        Self {
+            message: value.message().to_string(),
+            undo_event_uuid: None,
+            history_changed: value.feedback.event_changed,
+            training_changed: value.feedback.classifier_changed,
+            sync_required: value.feedback.sync_required,
+        }
+    }
 }
 
 /// The durable origin of one user-visible training group.
@@ -1064,23 +1162,13 @@ impl AppleEngine {
                 RECENT_EVENT_LIMIT,
             )?
             .into_iter()
-            .map(|stored| {
-                AppleEvent::from_event_and_sync_status(
-                    stored.event,
-                    stored.synced,
-                    stored.confirmed,
-                )
-            })
+            .map(Into::into)
             .collect();
         let needs_review = sinus_app::review::needs_review(&store, now)?
             .into_iter()
             .map(|item| AppleReviewItem {
                 explanation: item.explanation(),
-                event: AppleEvent::from_event_and_sync_status(
-                    item.stored.event,
-                    item.stored.synced,
-                    item.stored.confirmed,
-                ),
+                event: item.stored.into(),
             })
             .collect();
         let monitored_hours = (now
@@ -1104,6 +1192,49 @@ impl AppleEngine {
                 monitored_hours.max(0.1),
             ),
             monitored_hours,
+        })
+    }
+
+    /// One local day's events, for browsing and correcting anything older than
+    /// `HistorySnapshot::recent_events`. Uses the same day boundaries as
+    /// `history`, so pass the same offset.
+    pub fn day_events(
+        &self,
+        query: DayQuery,
+        now_epoch_ms: i64,
+        timezone_offset_minutes: i32,
+    ) -> Result<DayEvents, AppleEngineError> {
+        check_timezone_offset(timezone_offset_minutes)?;
+        let now = timestamp(now_epoch_ms)?;
+        let date = query
+            .date_iso8601
+            .map(|date| {
+                date.parse::<NaiveDate>()
+                    .map_err(|_| AppleEngineError::InvalidArgument {
+                        message: format!("invalid date: {date}"),
+                    })
+            })
+            .transpose()?;
+        let limit = query.limit as usize;
+        let day = sinus_app::state::day_events_at_offset(
+            &*self.reader()?,
+            &sinus_app::state::DayQuery {
+                date,
+                event_type: query.event_type.map(Into::into),
+                keep: query.keep_uuids,
+                limit,
+            },
+            now,
+            timezone_offset_minutes,
+        )?;
+        Ok(DayEvents {
+            date_iso8601: day.date.to_string(),
+            days_ago: day.days_ago as u32,
+            previous_date_iso8601: day.previous.map(|date| date.to_string()),
+            next_date_iso8601: day.next.map(|date| date.to_string()),
+            events: day.events.into_iter().map(Into::into).collect(),
+            total: day.total as u64,
+            has_more: day.total > limit,
         })
     }
 
@@ -1172,6 +1303,30 @@ impl AppleEngine {
         self.flag(event_uuid, |store, uuid| {
             sinus_app::flag::clear_flag(store, uuid)
         })
+    }
+
+    /// "I just made a sound": log and learn from a sound of this type that the
+    /// detector missed. Usually answers `Listening` first, as a sound takes about two
+    /// seconds to analyse. Monitoring must keep running until the answer is there.
+    pub fn report_missed_sound(
+        &self,
+        event_type: AppleEventType,
+    ) -> Result<MissedSoundReply, AppleEngineError> {
+        Ok(self.lock()?.report_missed_sound(event_type.into())?.into())
+    }
+
+    /// Where the last report stands.
+    pub fn missed_sound_reply(&self) -> Result<MissedSoundReply, AppleEngineError> {
+        Ok(self.lock()?.missed_sound_reply()?.into())
+    }
+
+    /// Take back what a report did, by the uuid it gave. An event the report created
+    /// is removed; one the detector had logged gets its earlier feedback back.
+    pub fn undo_missed_sound(
+        &self,
+        event_uuid: String,
+    ) -> Result<MissedSoundResult, AppleEngineError> {
+        Ok(self.lock()?.undo_missed_sound(&event_uuid)?.into())
     }
 
     /// Remove one Training group by the id `training_groups` gave it:
@@ -1556,6 +1711,7 @@ impl AppleEngine {
         Ok(AppleFeedbackResult {
             event: AppleEvent::from_event_and_sync_status(updated, false, confirmed),
             event_changed: outcome.event_changed,
+            event_removed: outcome.event_removed,
             classifier_changed: outcome.classifier_changed,
             sync_required: outcome.sync_required,
             effect: outcome.training_effect.into(),
@@ -2182,6 +2338,55 @@ mod tests {
     }
 
     #[test]
+    fn an_event_that_left_the_recent_list_can_be_fixed_from_its_day() {
+        let (engine, dir) = temp_engine();
+        let occurred_at = "2026-07-23T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let event = emit_one_event(&engine, occurred_at);
+        let now = (occurred_at + chrono::Duration::days(1)).timestamp_millis();
+        let list = |date: Option<&str>, event_type, keep_uuids, limit| {
+            let query = DayQuery {
+                date_iso8601: date.map(str::to_string),
+                event_type,
+                keep_uuids,
+                limit,
+            };
+            engine.day_events(query, now, 0)
+        };
+        let history = engine.history(2, now, 0).unwrap();
+        assert!(history.recent_events.is_empty());
+        let date = Some(history.days[0].date_iso8601.as_str());
+
+        let today = list(None, None, vec![], 10).unwrap();
+        assert!(today.events.is_empty());
+        assert_eq!(today.previous_date_iso8601.as_deref(), date);
+
+        let day = list(date, None, vec![], 10).unwrap();
+        assert_eq!(day.events[0].uuid, event.uuid);
+        assert_eq!((day.days_ago, day.total, day.has_more), (1, 1, false));
+        let cut = list(date, None, vec![], 0).unwrap();
+        assert_eq!((cut.events.len(), cut.total, cut.has_more), (0, 1, true));
+
+        engine.report_false_positive(event.uuid.clone()).unwrap();
+        let day = list(date, Some(AppleEventType::Cough), vec![], 10).unwrap();
+        assert!(day.events[0].false_positive);
+        engine
+            .recharacterize(event.uuid.clone(), AppleEventType::Sneeze)
+            .unwrap();
+        let coughs = |keep| list(date, Some(AppleEventType::Cough), keep, 10).unwrap();
+        assert!(coughs(vec![]).events.is_empty());
+        let kept = coughs(vec![event.uuid.clone()]);
+        assert!(matches!(kept.events[0].event_type, AppleEventType::Sneeze));
+
+        assert!(matches!(
+            list(Some("yesterday"), None, vec![], 10),
+            Err(AppleEngineError::InvalidArgument { .. })
+        ));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn history_lists_uncertain_events_for_review_until_judged() {
         use sinus_core::types::{DecisionUncertainty, RunnerUpClass, ScoreSource};
         let (engine, dir) = temp_engine();
@@ -2255,6 +2460,69 @@ mod tests {
         emitted.extend(engine.stop_monitoring().unwrap());
         assert_eq!(emitted.len(), 1);
         emitted.into_iter().next().unwrap()
+    }
+
+    /// Poll as Swift does, feeding quiet audio meanwhile.
+    fn missed_sound(engine: &Arc<AppleEngine>, class: AppleEventType) -> MissedSoundResult {
+        let mut reply = engine.report_missed_sound(class).unwrap();
+        for seed in 0..20 {
+            match reply {
+                MissedSoundReply::Finished { result } => return result,
+                MissedSoundReply::Listening { retry_after_ms } => assert!(retry_after_ms > 0),
+            }
+            let quiet = sinus_core::synth::white_noise(3_200, 0.003, seed);
+            engine.push_pcm_16k(quiet).unwrap();
+            reply = engine.missed_sound_reply().unwrap();
+        }
+        panic!("no answer after four seconds of audio");
+    }
+
+    #[test]
+    fn a_missed_sound_is_logged_corrected_and_undone_over_the_bridge() {
+        let (engine, dir) = temp_engine();
+        let now = Utc::now();
+        let off = missed_sound(&engine, AppleEventType::Cough);
+        assert!(off.message.contains("microphone is off"));
+        assert!(!off.history_changed && !off.training_changed && !off.sync_required);
+        assert_eq!(off.undo_event_uuid, None);
+
+        // The tone is detected as a cough, still an open session when tapped.
+        let started = now.timestamp_millis() - 60_000;
+        engine.start_monitoring(started, 0).unwrap();
+        let mut signal = sinus_core::synth::white_noise(32_000, 0.003, 1);
+        signal.extend(sinus_core::synth::sine(6_400, 16_000, 300.0, 0.6));
+        assert!(engine.push_pcm_16k(signal).unwrap().is_empty());
+        let corrected = missed_sound(&engine, AppleEventType::Hawk);
+        assert!(corrected.history_changed && corrected.training_changed);
+        assert!(corrected.sync_required);
+        let detected = corrected.undo_event_uuid.unwrap();
+        let events = engine.history(1, now.timestamp_millis(), 0).unwrap();
+        assert_eq!(events.recent_events.len(), 1);
+        assert_eq!(events.recent_events[0].uuid, detected);
+
+        // With the detection deleted the sound counts as missed after all.
+        engine
+            .lock()
+            .unwrap()
+            .store()
+            .mark_deleted(&detected)
+            .unwrap();
+        let logged = missed_sound(&engine, AppleEventType::Sniffle);
+        let reported = logged.undo_event_uuid.unwrap();
+        assert_ne!(reported, detected);
+        let undone = engine.undo_missed_sound(reported.clone()).unwrap();
+        assert!(undone.history_changed && undone.training_changed && undone.sync_required);
+        assert_eq!(undone.undo_event_uuid, None);
+        let events = engine.history(1, now.timestamp_millis(), 0).unwrap();
+        assert!(events.recent_events.is_empty());
+
+        // The events list can undo it too, and says that the event is gone.
+        let logged = missed_sound(&engine, AppleEventType::Sniffle);
+        let removed = engine.clear_flag(logged.undo_event_uuid.unwrap()).unwrap();
+        assert!(removed.event_changed && removed.event_removed);
+        assert!(engine.stop_monitoring().unwrap().is_empty());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

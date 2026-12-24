@@ -29,6 +29,7 @@ func makeEvent(
 func makeFeedbackResult(
     event: AppleEvent = makeEvent(),
     eventChanged: Bool = true,
+    eventRemoved: Bool = false,
     classifierChanged: Bool = false,
     syncRequired: Bool = true,
     effect: AppleTrainingEffect = .applied,
@@ -37,6 +38,7 @@ func makeFeedbackResult(
     AppleFeedbackResult(
         event: event,
         eventChanged: eventChanged,
+        eventRemoved: eventRemoved,
         classifierChanged: classifierChanged,
         syncRequired: syncRequired,
         effect: effect,
@@ -52,6 +54,18 @@ func makeEmptyHistorySnapshot() -> HistorySnapshot {
         needsReview: [],
         congestionScorePerMonitoredHour: 0,
         monitoredHours: 0
+    )
+}
+
+func makeDayEvents(dateIso8601: String) -> DayEvents {
+    DayEvents(
+        dateIso8601: dateIso8601,
+        daysAgo: 0,
+        previousDateIso8601: "2026-07-22",
+        nextDateIso8601: nil,
+        events: [],
+        total: 0,
+        hasMore: false
     )
 }
 

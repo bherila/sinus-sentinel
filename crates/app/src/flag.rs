@@ -38,6 +38,8 @@ pub struct TrainingProgress {
 pub struct FeedbackOutcome {
     /// The canonical feedback/effective event state changed.
     pub event_changed: bool,
+    /// The event itself is gone: the user had reported it and took that back.
+    pub event_removed: bool,
     /// The virtual enrollment view changed and a live matcher must reload.
     pub classifier_changed: bool,
     /// Something about this event still has to reach the PHR. Says nothing about when:
@@ -56,7 +58,7 @@ pub struct BulkFeedbackOutcome {
     pub sync_required: bool,
 }
 
-fn apply_feedback(
+pub(crate) fn apply_feedback(
     store: &Store,
     event_uuid: &str,
     desired_state: EventFeedbackState,
@@ -112,6 +114,7 @@ fn outcome(
 
     Ok(FeedbackOutcome {
         event_changed: mutation.event_changed,
+        event_removed: false,
         classifier_changed: mutation.classifier_changed,
         sync_required: mutation.sync_required,
         training_effect,
@@ -138,6 +141,8 @@ pub fn report_false_positive(store: &Store, event_uuid: &str) -> Result<Feedback
 /// Correcting back to the classifier's original class is Undo, not a
 /// confirmation: it clears feedback and every classifier effect owned by the
 /// event rather than deriving contradictory positive and negative examples.
+/// A sound the user reported has no classifier class to go back to, only what
+/// they first said it was, so there it means confirming that again.
 pub fn recharacterize(
     store: &Store,
     event_uuid: &str,
@@ -147,7 +152,11 @@ pub fn recharacterize(
         .get_event(event_uuid)?
         .ok_or_else(|| Error::Config(format!("no such event: {event_uuid}")))?;
     if corrected == event.event_type {
-        return clear_flag(store, event_uuid);
+        return if store.is_user_reported(event_uuid)? {
+            confirm_event(store, event_uuid)
+        } else {
+            clear_flag(store, event_uuid)
+        };
     }
     apply_feedback(
         store,
@@ -162,7 +171,35 @@ pub fn recharacterize(
 /// The canonical `none` document is retained so that clearing propagates to other
 /// devices. Guided Teach rows are never part of this
 /// event-owned mutation.
+///
+/// An event the user reported (see [`crate::missed`]) starts out confirmed, and
+/// that report is all there is to it. Undoing a later answer goes back to the
+/// report; undoing the report itself deletes the event, here and in the PHR.
 pub fn clear_flag(store: &Store, event_uuid: &str) -> Result<FeedbackOutcome> {
+    if store.is_user_reported(event_uuid)? {
+        match store.event_feedback(event_uuid)?.map(|f| f.state) {
+            Some(EventFeedbackState::Corrected | EventFeedbackState::FalsePositive) => {
+                return confirm_event(store, event_uuid);
+            }
+            Some(EventFeedbackState::Confirmed) => {
+                // Cleared first: until the event is purged its document stays, and
+                // the matcher reads documents.
+                let cleared = forget_example(store, event_uuid)?;
+                store.mark_deleted(event_uuid)?;
+                return Ok(FeedbackOutcome {
+                    event_removed: true,
+                    sync_required: true,
+                    ..cleared
+                });
+            }
+            Some(EventFeedbackState::None) | None => {}
+        }
+    }
+    forget_example(store, event_uuid)
+}
+
+/// Clear the feedback on an event and keep the event, whoever logged it.
+fn forget_example(store: &Store, event_uuid: &str) -> Result<FeedbackOutcome> {
     apply_feedback(store, event_uuid, EventFeedbackState::None, None)
 }
 
@@ -187,7 +224,8 @@ const GUIDED_TAKE_PREFIX: &str = "guided:";
 ///
 /// That id has exactly two shapes: `guided:{enrollment id}` names a physical
 /// Teach take, and anything else is an event uuid whose canonical feedback
-/// should be cleared — the same Undo path History uses. Dispatching on the
+/// should be cleared, as Undo in History does, except that an event the user
+/// reported stays logged: only what it taught is removed. Dispatching on the
 /// shape here, rather than in every shell, keeps the mapping a single
 /// Rust-owned fact.
 ///
@@ -206,7 +244,7 @@ pub fn remove_training_group(store: &Store, group_id: &str) -> Result<Option<Bul
             if store.get_event(group_id)?.is_none() && store.event_feedback(group_id)?.is_none() {
                 return Ok(None);
             }
-            let outcome = clear_flag(store, group_id)?;
+            let outcome = forget_example(store, group_id)?;
             Ok(Some(BulkFeedbackOutcome {
                 groups_changed: usize::from(outcome.event_changed),
                 classifier_changed: outcome.classifier_changed,
@@ -272,6 +310,20 @@ mod tests {
                 .put_event_embedding(&event.uuid, &[0.1, 0.2, 0.3])
                 .unwrap();
         }
+        event
+    }
+
+    fn reported_event(store: &Store, class: EventType) -> Event {
+        let event = event(class, Utc::now());
+        let embedding = sinus_core::store::EventEmbeddingInsert {
+            event_uuid: &event.uuid,
+            embedding: &[0.1, 0.2, 0.3],
+            loudness: None,
+            model_version: None,
+            capture_device_id: None,
+        };
+        store.insert_reported_event(&event, embedding).unwrap();
+        confirm_event(store, &event.uuid).unwrap();
         event
     }
 
@@ -473,6 +525,50 @@ mod tests {
         let outcome = recharacterize(&store, &event.uuid, EventType::Cough).unwrap();
         assert_flags(outcome, true, true, true, TrainingEffect::Removed);
         assert!(store.classifier_enrollments().unwrap().is_empty());
+    }
+
+    /// Each undo of an event the user reported goes one step back, down to the
+    /// report itself, and undoing that removes the event.
+    #[test]
+    fn undoing_a_reported_event_ends_in_its_removal() {
+        let store = Store::open_in_memory().unwrap();
+        let event = reported_event(&store, EventType::Hawk);
+        let state = || store.event_feedback(&event.uuid).unwrap().unwrap().state;
+
+        report_false_positive(&store, &event.uuid).unwrap();
+        let undone = clear_flag(&store, &event.uuid).unwrap();
+        assert!(!undone.event_removed);
+        assert_eq!(state(), EventFeedbackState::Confirmed);
+
+        // Choosing the first type again is an answer, not an undo.
+        recharacterize(&store, &event.uuid, EventType::Cough).unwrap();
+        recharacterize(&store, &event.uuid, EventType::Hawk).unwrap();
+        assert_eq!(state(), EventFeedbackState::Confirmed);
+        assert_eq!(store.event_count().unwrap(), 1);
+
+        let undone = clear_flag(&store, &event.uuid).unwrap();
+        assert_flags(undone, true, true, true, TrainingEffect::Removed);
+        assert!(undone.event_removed);
+        assert_eq!(store.event_count().unwrap(), 0);
+        assert!(store.classifier_enrollments().unwrap().is_empty());
+
+        // A detection is never removed by an undo.
+        let detected = stored_event(&store, EventType::Cough, true);
+        confirm_event(&store, &detected.uuid).unwrap();
+        assert!(!clear_flag(&store, &detected.uuid).unwrap().event_removed);
+        assert_eq!(store.event_count().unwrap(), 1);
+    }
+
+    /// Forgetting an example says nothing about whether the sound was made.
+    #[test]
+    fn removing_the_training_of_a_reported_event_keeps_the_event() {
+        let store = Store::open_in_memory().unwrap();
+        let first = reported_event(&store, EventType::Hawk);
+        remove_training_group(&store, &first.uuid).unwrap().unwrap();
+        reported_event(&store, EventType::Sniffle);
+        clear_all_feedback(&store).unwrap();
+        assert!(store.classifier_enrollments().unwrap().is_empty());
+        assert_eq!(store.event_count().unwrap(), 2);
     }
 
     #[test]

@@ -6,7 +6,10 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, params_from_iter, types::Value, Connection, OptionalExtension, Transaction,
+    TransactionBehavior,
+};
 
 use crate::classify::loudness::LoudnessSample;
 use crate::classify::proto::{Enrollment, PrototypeMatcher};
@@ -751,6 +754,13 @@ impl Store {
                  ALTER TABLE events ADD COLUMN decision_margin REAL NULL;
                  ALTER TABLE events ADD COLUMN win_source TEXT NULL;",
             ),
+            (
+                // Whether the user reported this sound rather than the detector
+                // hearing it. Local: the PHR is not told. Undoing the feedback on
+                // such an event has to remove it, as nothing else vouches for it.
+                15,
+                "ALTER TABLE events ADD COLUMN user_reported INTEGER NOT NULL DEFAULT 0;",
+            ),
         ];
 
         // The three worker threads each open their own Store at startup, so on
@@ -831,6 +841,37 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// Insert an event the user reported and the detector did not, with the
+    /// embedding of the window it was heard in.
+    pub fn insert_reported_event(
+        &self,
+        event: &Event,
+        embedding: EventEmbeddingInsert<'_>,
+    ) -> Result<()> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        self.insert_event(event)?;
+        tx.execute(
+            "UPDATE events SET user_reported = 1 WHERE uuid = ?1",
+            params![event.uuid],
+        )?;
+        self.put_event_embedding_full(embedding)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether the user reported this event, as opposed to the detector.
+    pub fn is_user_reported(&self, uuid: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT user_reported FROM events WHERE uuid = ?1",
+                params![uuid],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
     }
 
     /// Decode a row into an [`Event`], or `Ok(None)` if it is unparseable. A health
@@ -1544,7 +1585,43 @@ impl Store {
         to: DateTime<Utc>,
         limit: usize,
     ) -> Result<Vec<EventWithSyncStatus>> {
-        self.events_with_sync_status(from, to, "1", limit as i64)
+        self.events_with_sync_status(from, to, "1", &[], limit as i64)
+    }
+
+    /// Like [`Store::recent_events_with_sync_status_limited`], for one class
+    /// (`None` for all) as currently labelled, plus how many events matched
+    /// before `limit` cut them. Events in `keep` are listed whatever their class
+    /// has become.
+    pub fn events_of_type_with_sync_status(
+        &self,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        event_type: Option<EventType>,
+        keep: &[String],
+        limit: usize,
+    ) -> Result<(Vec<EventWithSyncStatus>, usize)> {
+        const CONDITION: &str = "?3 IS NULL
+             OR COALESCE(events.corrected_to, events.event_type) = ?3
+             OR events.uuid IN (SELECT value FROM json_each(?4))";
+        let event_type = event_type.map(|class| class.as_str().to_string());
+        let keep = serde_json::to_string(keep)?;
+        let total: i64 = self.conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM events
+                 WHERE occurred_at >= ?1 AND occurred_at < ?2 AND deleted = 0
+                   AND ({CONDITION})"
+            ),
+            params![from.to_rfc3339(), to.to_rfc3339(), event_type, keep],
+            |row| row.get(0),
+        )?;
+        let events = self.events_with_sync_status(
+            from,
+            to,
+            CONDITION,
+            &[event_type.into(), keep.into()],
+            limit as i64,
+        )?;
+        Ok((events, total as usize))
     }
 
     /// Live events that carry decision uncertainty and that the user has not
@@ -1562,15 +1639,18 @@ impl Store {
              AND events.false_positive_at IS NULL
              AND events.corrected_to IS NULL
              AND COALESCE(event_feedback.state, 'none') = 'none'",
+            &[],
             -1, // no limit
         )
     }
 
+    /// `condition` may refer to `condition_params` as `?3` onwards.
     fn events_with_sync_status(
         &self,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
         condition: &'static str,
+        condition_params: &[Value],
         limit: i64,
     ) -> Result<Vec<EventWithSyncStatus>> {
         let mut stmt = self.conn.prepare(&format!(
@@ -1591,10 +1671,12 @@ impl Store {
              LEFT JOIN event_feedback ON event_feedback.event_uuid = events.uuid
              WHERE events.occurred_at >= ?1 AND events.occurred_at < ?2 AND events.deleted = 0
                AND ({condition})
-             ORDER BY events.occurred_at DESC
-             LIMIT ?3"
+             ORDER BY events.occurred_at DESC, events.uuid
+             LIMIT {limit}"
         ))?;
-        let rows = stmt.query_map(params![from.to_rfc3339(), to.to_rfc3339(), limit], |row| {
+        let range = [from.to_rfc3339().into(), to.to_rfc3339().into()];
+        let params = params_from_iter(range.iter().chain(condition_params));
+        let rows = stmt.query_map(params, |row| {
             let Some(event) = Self::row_to_event(row)? else {
                 return Ok(None);
             };
@@ -2723,6 +2805,7 @@ mod tests {
     /// newest-first, so a new migration needs only its own entry at the top.
     fn rewind_schema_to(store: &Store, version: i64) {
         let undo: &[(i64, &str)] = &[
+            (15, "ALTER TABLE events DROP COLUMN user_reported;"),
             (
                 14,
                 "ALTER TABLE events DROP COLUMN runner_up_class;
@@ -3776,6 +3859,44 @@ mod tests {
         // Undo restores it to the counted set.
         store.clear_flag("fp").unwrap();
         assert_eq!(store.events_in_range(from, to).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn events_of_type_follow_corrections_and_count_past_the_limit() {
+        let store = Store::open_in_memory().unwrap();
+        let from = Utc::now() - chrono::Duration::days(1);
+        let to = Utc::now() + chrono::Duration::days(1);
+        for uuid in ["a", "b", "corrected", "deleted", "reported"] {
+            store.insert_event(&sample_event(uuid)).unwrap();
+        }
+        let detected = sample_event("a").event_type;
+        store
+            .recharacterize("corrected", EventType::Sneeze)
+            .unwrap();
+        store.mark_false_positive("reported").unwrap();
+        store.mark_deleted("deleted").unwrap();
+        let list = |event_type, keep: &[String], limit| {
+            let (events, total) = store
+                .events_of_type_with_sync_status(from, to, event_type, keep, limit)
+                .unwrap();
+            let mut uuids: Vec<String> = events.into_iter().map(|e| e.event.uuid).collect();
+            uuids.sort();
+            (uuids.join(" "), total)
+        };
+
+        assert_eq!(list(None, &[], 10), ("a b corrected reported".into(), 4));
+        assert_eq!(list(Some(detected), &[], 10), ("a b reported".into(), 3));
+        assert_eq!(
+            list(Some(EventType::Sneeze), &[], 10),
+            ("corrected".into(), 1)
+        );
+        // Kept by uuid, but a deleted event stays gone.
+        let keep = ["corrected".to_string(), "deleted".to_string()];
+        assert_eq!(
+            list(Some(detected), &keep, 10),
+            ("a b corrected reported".into(), 4)
+        );
+        assert_eq!(list(None, &[], 0), (String::new(), 4));
     }
 
     #[test]

@@ -49,8 +49,11 @@ model_sources=(
   "$source_root/Models/ServerUrlNormalizer.swift"
   "$source_root/Models/DevicePairing.swift"
   "$source_root/Models/EventTypeDisplay.swift"
+  "$source_root/Models/DayName.swift"
   "$source_root/Models/HistoryEngineProtocol.swift"
   "$source_root/Models/HistoryModel.swift"
+  "$source_root/Models/MissedSoundEngineProtocol.swift"
+  "$source_root/Models/MissedSoundModel.swift"
   "$source_root/Models/TrainingEngineProtocol.swift"
   "$source_root/Models/TrainingModel.swift"
   # TrainingModel.attach()/finishTake() name this type; TrainingModelTests
