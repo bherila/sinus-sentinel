@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use sinus_core::classify::embed::Embedder;
 use sinus_core::classify::proto::PrototypeMatcher;
-use sinus_core::classify::takes::{most_redundant, Take};
+use sinus_core::classify::takes::{most_redundant, nearest_duplicate, Take};
 use sinus_core::error::{Error, Result};
 use sinus_core::mel::{loudest_patch, loudest_window};
 use sinus_core::pipeline::StreamingPipeline;
@@ -116,8 +116,9 @@ pub enum TakeNote {
     ReplacedDuplicate,
     /// The class was full, so its most redundant earlier take was removed.
     ReplacedMostRedundant,
-    /// It was kept beside the earlier take it nearly repeats.
-    KeptDuplicate,
+    /// An earlier take is nearly identical, so the two count as one example:
+    /// the user kept both, or was not asked because their levels differ.
+    CountsOnce,
 }
 
 impl TakeNote {
@@ -128,7 +129,7 @@ impl TakeNote {
             TakeNote::ReplacedMostRedundant => {
                 "This class was full, so its most redundant earlier take was removed."
             }
-            TakeNote::KeptDuplicate => {
+            TakeNote::CountsOnce => {
                 "It and the nearly identical earlier take count as one example."
             }
         }
@@ -211,8 +212,9 @@ pub enum TakeOutcome {
 ///
 /// `room_floor_dbfs` must be the adaptive floor from *before* the take: a sound
 /// held for the whole three seconds can itself be adopted as the room, which
-/// would make a loud take look quiet. Loudness helps tell near-duplicates apart
-/// and does not influence scoring.
+/// would make a loud take look quiet. Pass `None` when the room is not known
+/// yet, which leaves the take's dB over the room unrecorded. Loudness only tells
+/// a careless repeat from a deliberate variation; it does not influence scoring.
 pub fn enroll_take<E: Embedder>(
     store: &Store,
     pipeline: &StreamingPipeline<E>,
@@ -277,25 +279,28 @@ fn save_take(
         Some((earlier, choice))
     });
     let policy = store.take_policy()?;
+    let takes: Vec<Take<'_>> = guided.iter().map(StoredEnrollment::as_take).collect();
+    // Without a level, so compared on what every device counts by.
+    let incoming = Take {
+        uuid: &[],
+        embedding: &take.embedding,
+        peak_snr_db: None,
+    };
     let (removed, note) = match duplicate {
         Some((earlier, DuplicateChoice::Replace)) => {
             (Some(earlier), Some(TakeNote::ReplacedDuplicate))
         }
         _ if guided.len() >= policy.max_takes_per_class => {
-            let takes: Vec<Take<'_>> = guided.iter().map(StoredEnrollment::as_take).collect();
-            let incoming = Take {
-                uuid: &[],
-                embedding: &take.embedding,
-                peak_snr_db: take.peak_snr_db,
-            };
             let index = most_redundant(&takes, incoming, &policy);
             (
                 index.map(|index| &guided[index]),
                 Some(TakeNote::ReplacedMostRedundant),
             )
         }
-        Some((_, DuplicateChoice::KeepBoth)) => (None, Some(TakeNote::KeptDuplicate)),
-        None => (None, None),
+        _ => {
+            let repeats = nearest_duplicate(&takes, incoming, &policy).is_some();
+            (None, repeats.then_some(TakeNote::CountsOnce))
+        }
     };
 
     let (similarity, separation) = match (duplicate, removed) {
@@ -382,16 +387,18 @@ pub fn score_embedding(store: &Store, class: EventType, embedding: &[f32]) -> Re
     Ok((same, same - other))
 }
 
-/// Loudest 50 ms hop in a buffer, dBFS — the same measure events record, so a
-/// take that matches poorly can be checked against how loud it actually was.
+/// Loudest 50 ms hop in a buffer, dBFS — the same measure a detection retains
+/// for its embedded window, so takes and detections can be compared. A shorter
+/// piece left at the end is measured on its own, so no audio goes unheard.
 /// `None` for a buffer shorter than one hop.
 pub fn peak_dbfs(samples: &[f32]) -> Option<f32> {
     const HOP: usize = SAMPLE_RATE as usize / 20;
 
+    if samples.len() < HOP {
+        return None;
+    }
     samples
-        .as_chunks::<HOP>()
-        .0
-        .iter()
+        .chunks(HOP)
         .map(|hop| {
             let sum_sq: f64 = hop.iter().map(|&x| (x as f64) * (x as f64)).sum();
             let rms = (sum_sq / hop.len() as f64).sqrt();
@@ -628,6 +635,23 @@ mod tests {
             .is_some()
     }
 
+    /// A stored take as another device pulls it from the PHR.
+    fn remote(row: &StoredEnrollment) -> RemoteEnrollment {
+        RemoteEnrollment {
+            uuid: row.uuid.clone(),
+            class: row.enrollment.class,
+            embedding: row.enrollment.embedding.clone(),
+            is_negative: row.enrollment.is_negative,
+            created_at: row.created_at.clone(),
+            similarity: row.similarity,
+            separation: row.separation,
+            peak_dbfs: row.peak_dbfs,
+            model_version: row.model_version.clone(),
+            source_event_uuid: None,
+            negative_scoped: false,
+        }
+    }
+
     fn uuids(store: &Store) -> Vec<Vec<u8>> {
         let takes = store.guided_takes(EventType::Hawk).unwrap();
         takes.into_iter().map(|take| take.uuid).collect()
@@ -807,6 +831,16 @@ mod tests {
         assert_eq!(stored.enrollment.embedding, expected);
     }
 
+    /// The embedded window ends 25 ms into a hop; sound there is measured too.
+    #[test]
+    fn peak_includes_a_partial_last_hop() {
+        let mut samples = vec![0.01; 15_600];
+        samples[15_200..].fill(0.5);
+        let expected = 20.0 * 0.5f32.log10();
+        assert!((peak_dbfs(&samples).unwrap() - expected).abs() < 1e-3);
+        assert_eq!(peak_dbfs(&samples[..799]), None);
+    }
+
     /// An unknown floor yields no SNR and otherwise the same training result.
     #[test]
     fn a_take_without_a_floor_scores_identically() {
@@ -892,7 +926,8 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             assert_eq!(rows(&store), rows(&before));
-            let matcher = crate::monitor::prototypes_from_store(&store)
+            let matcher = store
+                .prototype_matcher(PROTOTYPE_SIM_THRESHOLD, PROTOTYPE_NEGATIVE_MARGIN)
                 .unwrap()
                 .unwrap();
             assert_eq!(format!("{matcher:?}"), format!("{:?}", previous(&before)));
@@ -906,7 +941,11 @@ mod tests {
         saved(take_at(&store, 0.0, Some(20.0)));
         // Either side of the similarity threshold, then of the SNR one.
         saved(take_at(&store, 11.6, Some(20.0)));
-        saved(take_at(&store, -11.4, Some(23.5)));
+        let louder = saved(take_at(&store, -11.4, Some(23.5)));
+        // Not worth a question, but it does not count as another example, on
+        // this device or on one that cannot know the level.
+        assert_eq!(louder.note, Some(TakeNote::CountsOnce));
+        assert_eq!(louder.examples, 2);
         let before = uuids(&store);
         let status = badge(&store);
 
@@ -936,7 +975,7 @@ mod tests {
         for kept in 1..=4 {
             let pending = duplicate(take_at(&store, kept as f32, None));
             let result = resolve_duplicate(&store, &pending, DuplicateChoice::KeepBoth).unwrap();
-            assert_eq!(result.note, Some(TakeNote::KeptDuplicate));
+            assert_eq!(result.note, Some(TakeNote::CountsOnce));
             assert_eq!(result.examples, 1);
             assert_eq!(result.status, ClassStatus::Inactive { needed: 2 });
             assert_eq!(badge(&store), result.status);
@@ -1104,20 +1143,7 @@ mod tests {
             let pushed = store.pending_enrollments(100).unwrap();
             let gone = store.pending_enrollment_deletions(100).unwrap();
             for row in &pushed {
-                let remote = RemoteEnrollment {
-                    uuid: row.uuid.clone(),
-                    class: row.enrollment.class,
-                    embedding: row.enrollment.embedding.clone(),
-                    is_negative: false,
-                    created_at: row.created_at.clone(),
-                    similarity: row.similarity,
-                    separation: row.separation,
-                    peak_dbfs: row.peak_dbfs,
-                    model_version: row.model_version.clone(),
-                    source_event_uuid: None,
-                    negative_scoped: false,
-                };
-                server.insert(row.uuid.clone(), remote);
+                server.insert(row.uuid.clone(), remote(row));
                 store
                     .mark_enrollments_synced(std::slice::from_ref(&row.uuid))
                     .unwrap();
@@ -1153,6 +1179,36 @@ mod tests {
         saved(take_at(&a, 250.0, None));
         assert_eq!(uuids(&a).len(), held);
         assert_eq!(a.pending_enrollment_deletions(100).unwrap().len(), 1);
+    }
+
+    /// The same takes must activate the same classes on every device: one that
+    /// pulled them, in any order, knows neither their levels nor the order they
+    /// were recorded in.
+    #[test]
+    fn every_device_counts_the_same_takes_alike() {
+        let recorder = Store::open_in_memory().unwrap();
+        for (degrees, snr) in [
+            (0.0, Some(10.0)),
+            (3.0, Some(30.0)),
+            (8.0, None),
+            (18.0, Some(10.0)),
+            (30.0, Some(22.0)),
+        ] {
+            if let TakeOutcome::NearDuplicate(pending) = take_at(&recorder, degrees, snr) {
+                resolve_duplicate(&recorder, &pending, DuplicateChoice::KeepBoth).unwrap();
+            }
+        }
+        let rows = recorder.guided_takes(EventType::Hawk).unwrap();
+        let counts = recorder.classifier_enrollment_counts().unwrap();
+        assert_eq!((rows.len(), counts[&EventType::Hawk]), (5, 3));
+        for offset in 0..rows.len() {
+            let puller = Store::open_in_memory().unwrap();
+            for row in rows.iter().cycle().skip(offset).step_by(2).take(rows.len()) {
+                assert!(puller.upsert_remote_enrollment(&remote(row)).unwrap());
+            }
+            assert_eq!(puller.classifier_enrollment_counts().unwrap(), counts);
+            assert!(detects_hawk(&puller) && detects_hawk(&recorder));
+        }
     }
 
     #[test]

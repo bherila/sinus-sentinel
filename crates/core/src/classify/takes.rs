@@ -5,6 +5,12 @@
 //! up its most redundant take rather than an arbitrary one. Examples derived
 //! from event feedback are outside this module: each belongs to one canonical
 //! feedback document and always counts as itself.
+//!
+//! What a class's takes amount to is judged on their embeddings alone, which
+//! sync byte for byte, so every device holding the same takes reaches the same
+//! answer in whatever order they arrived. A take's level over the room is known
+//! only to the device that recorded it. It therefore only spares that device's
+//! user a question, about a repeat at a clearly different loudness.
 
 use std::cmp::Ordering;
 
@@ -21,15 +27,17 @@ pub const DEFAULT_DUPLICATE_SIMILARITY: f32 = 0.98;
 pub const DEFAULT_DUPLICATE_SNR_DB: f32 = 3.0;
 pub const DEFAULT_MAX_TAKES_PER_CLASS: usize = 50;
 
-/// When two takes are the same take twice, and how many a class may hold.
+/// When takes repeat each other, and how many a class may hold.
 /// Device-local; read through [`crate::store::Store::take_policy`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TakePolicy {
-    /// Two takes are near-duplicates when their cosine similarity is strictly
-    /// above this. `1.0` turns near-duplicate handling off.
+    /// Takes whose cosine similarity is strictly above this count as one
+    /// example. `1.0` turns near-duplicate handling off.
     pub duplicate_similarity: f32,
-    /// ...and their peak SNRs differ by at most this many dB. A take without an
-    /// SNR (legacy, or pulled from another device) is judged on similarity alone.
+    /// The user is asked before such a take is saved if, in addition, the peak
+    /// SNRs differ by at most this many dB. When either take has no SNR (legacy,
+    /// recorded before the room was known, or pulled from another device),
+    /// similarity alone decides.
     pub duplicate_snr_db: f32,
     /// Guided takes per class at which saving one more removes the most
     /// redundant existing one.
@@ -76,16 +84,21 @@ impl TakePolicy {
         }
     }
 
+    /// Whether two takes this similar count as one example.
+    fn counts_once(&self, similarity: f32) -> bool {
+        // Rounding can put the cosine of identical vectors just above 1, so
+        // "off" is tested on the threshold rather than on the comparison.
+        self.duplicate_similarity < 1.0 && similarity > self.duplicate_similarity
+    }
+
+    /// Whether saving one take beside the other needs the user's say.
     pub fn is_near_duplicate(
         &self,
         similarity: f32,
         snr_a: Option<f32>,
         snr_b: Option<f32>,
     ) -> bool {
-        // Rounding can put the cosine of identical vectors just above 1, so
-        // "off" is tested on the threshold rather than on the comparison.
-        self.duplicate_similarity < 1.0
-            && similarity > self.duplicate_similarity
+        self.counts_once(similarity)
             && snr_a
                 .zip(snr_b)
                 .is_none_or(|(a, b)| (a - b).abs() <= self.duplicate_snr_db)
@@ -103,15 +116,15 @@ pub struct Take<'a> {
 }
 
 /// How many of `takes` count toward activation: as many as can be picked with no
-/// two of them near-duplicates of each other.
+/// two of them more similar than [`TakePolicy::duplicate_similarity`].
 ///
 /// Up to [`MIN_POSITIVE_EXAMPLES`], the only part that decides whether a class
 /// may fire, this is exact. It therefore depends on neither the order of `takes`
 /// nor a choice of cluster centres, and recording another take can never lower
-/// it — unlike merging everything reachable through a chain of near-duplicates,
-/// where one take in the middle could fuse two distinct ones. Beyond that the
-/// count is informational and greedy: takes with the fewest near-duplicates
-/// first, ties by uuid. Without near-duplicates it is simply `takes.len()`.
+/// it — unlike merging everything reachable through a chain of similar takes,
+/// where one in the middle could fuse two distinct ones. Beyond that the count
+/// is informational and greedy: takes with the fewest repeats first, ties by
+/// uuid. Without repeats it is simply `takes.len()`.
 pub fn independent_takes(takes: &[Take<'_>], policy: &TakePolicy) -> usize {
     let all: Vec<usize> = (0..takes.len()).collect();
     Comparison::new(takes, policy).independent(&all)
@@ -141,10 +154,9 @@ pub fn nearest_duplicate(
 /// Which of `takes` to give up so that `incoming` fits, keeping the rest as
 /// varied as possible. `None` only when there is nothing to give up.
 ///
-/// In order of preference: a take the class does not need to stay active, one
-/// that has a near-duplicate, then the one most similar to its nearest
-/// neighbour — compared on the next-nearest when that ties, as it always does
-/// between the two members of the closest pair.
+/// Prefers a take the class does not need to stay active, then the one most
+/// similar to its nearest neighbour — compared on the next-nearest when that
+/// ties, as it always does between the two members of the closest pair.
 pub fn most_redundant(
     takes: &[Take<'_>],
     incoming: Take<'_>,
@@ -160,13 +172,12 @@ pub fn most_redundant(
         .map(|&index| {
             let others: Vec<usize> = (0..with_incoming.len()).filter(|&i| i != index).collect();
             let expendable = comparison.independent(&others) >= needed;
-            let duplicated = others.iter().any(|&i| comparison.duplicate[index][i]);
             let mut nearest: Vec<f32> = others
                 .iter()
                 .map(|&i| comparison.similarity[index][i])
                 .collect();
             nearest.sort_by(|a, b| b.total_cmp(a));
-            (index, (expendable, duplicated), nearest)
+            (index, expendable, nearest)
         })
         .max_by(|a, b| {
             a.1.cmp(&b.1)
@@ -180,27 +191,26 @@ pub fn most_redundant(
 struct Comparison<'a> {
     uuids: Vec<&'a [u8]>,
     similarity: Vec<Vec<f32>>,
-    duplicate: Vec<Vec<bool>>,
+    repeats: Vec<Vec<bool>>,
 }
 
 impl<'a> Comparison<'a> {
     fn new(takes: &[Take<'a>], policy: &TakePolicy) -> Self {
         let directions: Vec<Vec<f32>> = takes.iter().map(|t| normalize(t.embedding)).collect();
         let mut similarity = vec![vec![-1.0; takes.len()]; takes.len()];
-        let mut duplicate = vec![vec![false; takes.len()]; takes.len()];
+        let mut repeats = vec![vec![false; takes.len()]; takes.len()];
         for a in 0..takes.len() {
             for b in 0..a {
                 let value = dot(&directions[a], &directions[b]);
-                let same =
-                    policy.is_near_duplicate(value, takes[a].peak_snr_db, takes[b].peak_snr_db);
                 (similarity[a][b], similarity[b][a]) = (value, value);
-                (duplicate[a][b], duplicate[b][a]) = (same, same);
+                let repeat = policy.counts_once(value);
+                (repeats[a][b], repeats[b][a]) = (repeat, repeat);
             }
         }
         Comparison {
             uuids: takes.iter().map(|take| take.uuid).collect(),
             similarity,
-            duplicate,
+            repeats,
         }
     }
 
@@ -208,12 +218,12 @@ impl<'a> Comparison<'a> {
     fn independent(&self, members: &[usize]) -> usize {
         let mut order = members.to_vec();
         order.sort_by_cached_key(|&i| {
-            let duplicates = members.iter().filter(|&&j| self.duplicate[i][j]).count();
-            (duplicates, self.uuids[i])
+            let repeats = members.iter().filter(|&&j| self.repeats[i][j]).count();
+            (repeats, self.uuids[i])
         });
         let mut counted: Vec<usize> = Vec::new();
         for i in order {
-            if !counted.iter().any(|&j| self.duplicate[i][j]) {
+            if !counted.iter().any(|&j| self.repeats[i][j]) {
                 counted.push(i);
             }
         }
@@ -224,14 +234,14 @@ impl<'a> Comparison<'a> {
         count
     }
 
-    /// Whether `size` of `members` can be picked with no near-duplicate pair.
+    /// Whether `size` of `members` can be picked with no two repeating each other.
     fn has_independent(&self, members: &[usize], size: usize) -> bool {
         size == 0
             || members.iter().enumerate().any(|(position, &i)| {
                 let rest: Vec<usize> = members[position + 1..]
                     .iter()
                     .copied()
-                    .filter(|&j| !self.duplicate[i][j])
+                    .filter(|&j| !self.repeats[i][j])
                     .collect();
                 self.has_independent(&rest, size - 1)
             })
@@ -349,10 +359,10 @@ mod tests {
         assert_eq!(count(&[0.0, 1.0, 45.0, 46.0, 90.0]), 3);
         // Distinct takes all count, past the threshold too.
         assert_eq!(count(&[0.0, 30.0, 60.0, 90.0, 120.0]), 5);
-        // The same sound at clearly different loudness is a different example.
+        // Levels do not sync, so they must not make devices disagree.
         let policy = TakePolicy::default();
-        let by_level = [(0.0, Some(10.0)), (0.0, Some(20.0)), (0.0, Some(30.0))];
-        assert_eq!(count_with(&by_level, &policy), 3);
+        let by_level = [(0.0, Some(10.0)), (0.0, Some(20.0)), (0.0, None)];
+        assert_eq!(count_with(&by_level, &policy), 1);
     }
 
     /// Neither the order takes arrive in nor their uuids may change whether a
@@ -461,40 +471,23 @@ mod tests {
         assert_eq!(victim(&set(&[0.0, 40.0, 80.0, 120.0]), 78.0), 80.0);
         // Order does not matter.
         assert_eq!(victim(&set(&[120.0, 80.0, 55.0, 40.0, 0.0]), 160.0), 55.0);
-
-        // 0 and 5 are closer, but differ in level; 90 and 100 are the same take twice.
-        let levels = [
-            (0.0, Some(10.0)),
-            (5.0, Some(30.0)),
-            (45.0, Some(10.0)),
-            (90.0, Some(10.0)),
-            (100.0, Some(10.0)),
-        ];
-        assert!([90.0, 100.0].contains(&victim(&levels, 150.0)));
     }
 
     /// Making room must not switch off a class that was detecting.
     #[test]
     fn making_room_keeps_an_active_class_active() {
-        // 0 and 0.5 are the closest pair, told apart by level, and 0.5 is the
-        // most redundant of all once the incoming take duplicates it. But three
-        // distinct takes remain only if 10, between 0 and 20, is the one to go.
-        let existing = [
-            (0.0, Some(10.0)),
-            (0.5, Some(40.0)),
-            (10.0, Some(10.0)),
-            (20.0, Some(10.0)),
-        ];
-        let policy = TakePolicy::default();
-        assert_eq!(count_with(&existing, &policy), 3);
-        assert_eq!(victim(&existing, -10.6), 10.0);
-        let without = |angle| {
-            let mut left = existing.to_vec();
-            left.retain(|(kept, _)| *kept != angle);
-            left.push((-10.6, None));
-            count_with(&left, &policy)
+        // 25 is the most redundant once 23 arrives, but is what keeps 13, 25 and
+        // 38 or 40 three distinct takes.
+        let existing = [13.0, 25.0, 31.0, 38.0, 40.0];
+        let without = |gone: f32| {
+            let mut left: Vec<f32> = existing.iter().copied().filter(|a| *a != gone).collect();
+            left.push(23.0);
+            count(&left)
         };
-        assert_eq!([0.0, 0.5, 10.0, 20.0].map(without), [2, 2, 3, 2]);
+        assert_eq!(count(&existing), 3);
+        assert_eq!(without(25.0), 2);
+        let gone = victim(&existing.map(|a| (a, None)), 23.0);
+        assert_eq!((gone, without(gone)), (38.0, 3));
     }
 
     /// Repeatedly making room converges on the varied takes, not the crowd.

@@ -14,6 +14,7 @@ use std::process::ExitCode;
 
 use sinus_core::audio::{write_wav_16k_mono, AudioSource, BufferedAudioSource};
 use sinus_core::classify::embed::{BandHeuristicEmbedder, Embedder, WindowFeatures};
+use sinus_core::classify::loudness::{LoudnessProfiles, LoudnessRanking};
 use sinus_core::gate::GateConfig;
 use sinus_core::mel::{loudest_patch, MelPatch};
 use sinus_core::pipeline::{Pipeline, PipelineConfig, PipelineResult, StreamingPipeline};
@@ -139,7 +140,15 @@ fn build_pipeline(
             .prototype_matcher(PROTOTYPE_SIM_THRESHOLD, PROTOTYPE_NEGATIVE_MARGIN)
             .map_err(|e| e.to_string())?;
         if let Some(matcher) = matcher {
-            pipeline = pipeline.with_prototypes(matcher);
+            // The device the database belongs to, not the one replaying it.
+            let device_id = store.setting_get("device_id").map_err(|e| e.to_string())?;
+            let samples = store
+                .classifier_loudness_samples()
+                .map_err(|e| e.to_string())?;
+            let loudness = device_id.map_or_else(LoudnessProfiles::default, |id| {
+                LoudnessProfiles::from_samples(&samples, &id)
+            });
+            pipeline = pipeline.with_prototypes(matcher.with_loudness_profiles(loudness));
         }
     }
     Ok(pipeline)
@@ -203,6 +212,9 @@ fn cmd_classify(args: &[String]) -> Result<(), String> {
             top.join(" "),
             hit
         );
+        if let Some(ranking) = &w.loudness {
+            println!("             {}", describe_loudness(ranking));
+        }
     }
 
     println!("== events ==");
@@ -229,6 +241,36 @@ fn cmd_classify(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// One line that accounts for a loudness ranking: each candidate's base score,
+/// compatibility and adjustment, then the decision without loudness and with it.
+fn describe_loudness(ranking: &LoudnessRanking) -> String {
+    let level = ranking
+        .peak_snr_db
+        .map_or("unknown".to_string(), |db| format!("{db:+.1}dB"));
+    let candidates: Vec<String> = ranking
+        .candidates
+        .iter()
+        .map(|c| {
+            let fit = c
+                .compatibility
+                .map_or("none".to_string(), |fit| format!("{fit:.2}"));
+            format!(
+                "{} base={:.3} fit={fit} adj={:+.3}",
+                c.event_type.as_str(),
+                c.base_score,
+                c.adjustment
+            )
+        })
+        .collect();
+    format!(
+        "loudness {level} over room, {}: {} | {} -> {}",
+        ranking.source.as_str(),
+        candidates.join("; "),
+        ranking.baseline.event_type.as_str(),
+        ranking.selected.event_type.as_str()
+    )
 }
 
 fn cmd_enroll(args: &[String]) -> Result<(), String> {
@@ -531,5 +573,41 @@ mod tests {
             Some(EventType::NoseBlow)
         );
         assert_eq!(label_from_filename(Path::new("random.wav")), None);
+    }
+
+    #[test]
+    fn loudness_line_accounts_for_the_decision() {
+        use sinus_core::classify::decision::WindowHit;
+        use sinus_core::classify::loudness::{CandidateSource, RankedCandidate};
+
+        let candidate = |event_type, base_score, compatibility, adjustment| RankedCandidate {
+            event_type,
+            base_score,
+            compatibility,
+            adjustment,
+        };
+        let hit = |event_type, confidence| WindowHit {
+            event_type,
+            confidence,
+        };
+        let mut ranking = LoudnessRanking {
+            source: CandidateSource::Native,
+            peak_snr_db: Some(12.0),
+            candidates: vec![
+                candidate(EventType::Cough, 0.52, Some(0.011), -0.029),
+                candidate(EventType::Sneeze, 0.5, Some(1.0), 0.03),
+                candidate(EventType::Sniffle, 0.4, None, 0.0),
+            ],
+            baseline: hit(EventType::Cough, 0.52),
+            selected: hit(EventType::Sneeze, 0.5),
+        };
+        assert_eq!(
+            describe_loudness(&ranking),
+            "loudness +12.0dB over room, native: cough base=0.520 fit=0.01 adj=-0.029; \
+             sneeze base=0.500 fit=1.00 adj=+0.030; sniffle base=0.400 fit=none adj=+0.000 \
+             | cough -> sneeze"
+        );
+        ranking.peak_snr_db = None;
+        assert!(describe_loudness(&ranking).starts_with("loudness unknown over room"));
     }
 }

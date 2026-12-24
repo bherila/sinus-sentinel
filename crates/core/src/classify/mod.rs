@@ -7,9 +7,12 @@
 //! - [`takes`]: which guided Teach takes are redundant.
 //! - [`decision`]: stage-④ [`DecisionEngine`] (thresholds, weak-class coincidence,
 //!   speech guard).
+//! - [`loudness`]: disabled-by-default ranking of the candidates [`decision`]
+//!   already admitted, by how loud they are over the room.
 
 pub mod decision;
 pub mod embed;
+pub mod loudness;
 pub mod native;
 pub mod proto;
 pub mod takes;
@@ -19,6 +22,9 @@ pub mod yamnet;
 
 pub use decision::{DecisionConfig, DecisionEngine, WindowHit, WindowScores};
 pub use embed::{BandHeuristicEmbedder, Embedder, MockEmbedder, WindowFeatures, EMBED_DIM};
+pub use loudness::{
+    LoudnessConfig, LoudnessProfile, LoudnessProfiles, LoudnessRanking, LoudnessSample,
+};
 pub use native::{AudiosetMap, NativeScores};
 pub use proto::{cosine, Enrollment, Prototype, PrototypeMatcher};
 pub use takes::TakePolicy;

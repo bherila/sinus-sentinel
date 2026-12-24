@@ -48,9 +48,10 @@ impl SessionConfig {
     }
 }
 
-/// Mean of `hops` accumulated linear powers, back in dBFS.
-pub(crate) fn power_to_dbfs(power_sum: f64, hops: u32) -> f32 {
-    let mean_power = power_sum / hops as f64;
+/// Mean of accumulated linear power over what it was accumulated from, whether
+/// `count` is hops or samples, back in dBFS.
+pub(crate) fn power_to_dbfs(power_sum: f64, count: usize) -> f32 {
+    let mean_power = power_sum / count as f64;
     (10.0 * mean_power.max(1e-30).log10()) as f32
 }
 
@@ -65,15 +66,16 @@ pub(crate) fn power_to_dbfs(power_sum: f64, hops: u32) -> f32 {
 /// hop exactly once.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowLevels {
-    /// Loudest hop in the window, dBFS.
+    /// Loudest whole hop in the window, dBFS. For the event-wide peak.
     pub peak_dbfs: f32,
     /// Sum of linear power over `mean_hops` non-overlapping hops.
     pub power_sum: f64,
     pub mean_hops: u32,
-    /// Power-domain mean over every hop of this window, dBFS. Unlike
-    /// `power_sum` this includes the hops shared with the next window, so it
-    /// describes exactly the audio behind this window's embedding — and must
-    /// not be combined across windows.
+    /// Peak and power-domain mean, dBFS, over exactly the audio behind this
+    /// window's embedding: every whole hop, plus the partial one the patch ends
+    /// in. Windows share that audio with their neighbours, so these must not be
+    /// combined across windows.
+    pub window_peak_dbfs: f32,
     pub window_mean_dbfs: f32,
     /// Adaptive noise floor at the window's start, dBFS.
     pub floor_dbfs: f32,
@@ -83,7 +85,7 @@ impl WindowLevels {
     /// This window's own loudness, for retention beside its embedding.
     pub fn loudness(&self) -> WindowLoudness {
         WindowLoudness {
-            peak_dbfs: self.peak_dbfs,
+            peak_dbfs: self.window_peak_dbfs,
             mean_dbfs: self.window_mean_dbfs,
             noise_floor_dbfs: self.floor_dbfs,
         }
@@ -181,7 +183,7 @@ impl OpenSession {
 
     /// Power-domain mean converted back to dBFS.
     fn mean_dbfs(&self) -> Option<f32> {
-        (self.mean_hops > 0).then(|| power_to_dbfs(self.power_sum, self.mean_hops))
+        (self.mean_hops > 0).then(|| power_to_dbfs(self.power_sum, self.mean_hops as usize))
     }
 }
 
@@ -416,6 +418,7 @@ mod tests {
             peak_dbfs: peak,
             power_sum: 10f64.powf(peak as f64 / 10.0),
             mean_hops: 1,
+            window_peak_dbfs: peak,
             window_mean_dbfs: mean,
             floor_dbfs: floor,
         }

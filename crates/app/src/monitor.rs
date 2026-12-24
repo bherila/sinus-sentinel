@@ -9,6 +9,7 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use sinus_core::classify::embed::Embedder;
+use sinus_core::classify::loudness::LoudnessProfiles;
 use sinus_core::classify::proto::PrototypeMatcher;
 use sinus_core::error::{Error, Result};
 use sinus_core::gate::GateDiagnostics;
@@ -282,7 +283,18 @@ impl<E: Embedder> MonitoringEngine<E> {
 /// `None` when the user has taught nothing yet (in which case the pipeline runs
 /// the generic decision rules alone).
 pub fn prototypes_from_store(store: &Store) -> Result<Option<PrototypeMatcher>> {
-    store.prototype_matcher(PROTOTYPE_SIM_THRESHOLD, PROTOTYPE_NEGATIVE_MARGIN)
+    let Some(matcher) =
+        store.prototype_matcher(PROTOTYPE_SIM_THRESHOLD, PROTOTYPE_NEGATIVE_MARGIN)?
+    else {
+        return Ok(None);
+    };
+    // Levels are only comparable on one microphone, so the profiles are this
+    // machine's own. The pipeline ignores them while loudness ranking is off.
+    let loudness = LoudnessProfiles::from_samples(
+        &store.classifier_loudness_samples()?,
+        &crate::settings::ensure_device_id(store),
+    );
+    Ok(Some(matcher.with_loudness_profiles(loudness)))
 }
 
 #[cfg(test)]
@@ -578,6 +590,57 @@ mod tests {
         assert_eq!(feedback.peak_dbfs, Some(loudness.peak_dbfs));
         assert_eq!(feedback.mean_dbfs, Some(loudness.mean_dbfs));
         assert_eq!(feedback.noise_floor_dbfs, Some(loudness.noise_floor_dbfs));
+    }
+
+    /// Takes recorded here teach this machine a loudness profile; the same rows
+    /// read on another machine do not.
+    #[test]
+    fn loudness_profiles_come_from_this_devices_takes() {
+        let mut engine = engine();
+        engine.start_session(Utc::now(), 0);
+        engine
+            .push_pcm_16k(&synth::white_noise(16_000 * 5, 0.003, 3))
+            .unwrap();
+        let mut snr = 0.0;
+        // Distinct sounds at one level, so that all three count.
+        for (taken, hz) in [(1, 300.0), (2, 600.0), (3, 1000.0)] {
+            let tone = synth::sine(teach::TEACH_TAKE_SAMPLES, 16_000, hz, 0.3);
+            engine.begin_take();
+            let result = saved(engine.enroll_take(EventType::Hawk, &tone).unwrap());
+            snr = result.peak_snr_db.unwrap();
+            let matcher = prototypes_from_store(engine.store()).unwrap().unwrap();
+            assert_eq!(matcher.loudness_profiles().is_empty(), taken < 3);
+        }
+
+        let profile = |store: &Store| {
+            let matcher = prototypes_from_store(store).unwrap().unwrap();
+            assert!(!matcher.is_empty(), "the embeddings themselves carry over");
+            matcher.loudness_profiles().get(EventType::Hawk).copied()
+        };
+        let learned = profile(engine.store()).unwrap();
+        assert_eq!(learned.examples, 3);
+        assert!((learned.median_peak_snr_db - snr).abs() < 0.01);
+
+        engine
+            .store()
+            .setting_set(crate::settings::DEVICE_ID, "another-machine")
+            .unwrap();
+        assert_eq!(profile(engine.store()), None);
+    }
+
+    /// A take started before any room was heard is still learned from, but does
+    /// not record a dB-over-room figure made up from the default floor.
+    #[test]
+    fn take_snr_is_unknown_until_the_room_has_been_heard() {
+        let mut engine = engine();
+        engine.start_session(Utc::now(), 0);
+        engine.push_pcm_16k(&vec![0.0; 16_000 * 8]).unwrap();
+        engine.begin_take();
+        let tone = synth::sine(teach::TEACH_TAKE_SAMPLES, 16_000, 300.0, 0.3);
+        let result = saved(engine.enroll_take(EventType::Hawk, &tone).unwrap());
+        assert!(result.peak_dbfs.is_some());
+        assert_eq!(result.peak_snr_db, None);
+        assert_eq!(engine.store().enrollments().unwrap()[0].peak_snr_db, None);
     }
 
     /// A sound held for the whole take gets adopted as the room by the time the
