@@ -239,7 +239,45 @@ pub struct Event {
     pub rejected_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+/// Loudness of one exact analysis window — the window whose embedding is kept.
+///
+/// Deliberately separate from the peak/mean/floor on [`Event`], which describe
+/// the whole merged event: its loudest hop may belong to a different window
+/// than the one the classifier was most confident about. Diagnostic metadata
+/// only; nothing in the decision path reads it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowLoudness {
+    /// Loudest 50 ms hop in the window, dBFS.
+    pub peak_dbfs: f32,
+    /// Power-domain mean over the whole window, dBFS.
+    pub mean_dbfs: f32,
+    /// Adaptive noise floor at the window's start, dBFS.
+    pub noise_floor_dbfs: f32,
+}
+
+/// `peak - floor`: how far a sound rose above the room, in dB. `None` when
+/// either side was never recorded.
+pub fn peak_snr_db(peak_dbfs: Option<f32>, noise_floor_dbfs: Option<f32>) -> Option<f32> {
+    Some(peak_dbfs? - noise_floor_dbfs?)
+}
+
+/// How every shell words loudness: absolute level first, then dB over the room
+/// when the floor is known. `None` when no level was recorded, so a legacy row
+/// shows nothing rather than an invented zero.
+pub fn loudness_label(peak_dbfs: Option<f32>, peak_snr_db: Option<f32>) -> Option<String> {
+    let peak = peak_dbfs?;
+    Some(match peak_snr_db {
+        Some(snr) => format!("{peak:.0} dBFS ({snr:+.0} dB over room)"),
+        None => format!("{peak:.0} dBFS"),
+    })
+}
+
 impl Event {
+    /// The event's peak relative to the room, dB.
+    pub fn peak_snr_db(&self) -> Option<f32> {
+        peak_snr_db(self.peak_dbfs, self.noise_floor_dbfs)
+    }
+
     /// The class this event counts as: the correction when the user supplied
     /// one, otherwise what the classifier decided. Mirrors the PHR's
     /// `COALESCE(corrected_to_event_type, event_type)`.
@@ -265,6 +303,19 @@ mod tests {
             assert_eq!(EventType::parse(et.as_str()), Some(et));
         }
         assert_eq!(EventType::parse("nope"), None);
+    }
+
+    #[test]
+    fn loudness_label_tolerates_missing_levels() {
+        assert_eq!(
+            loudness_label(Some(-12.4), peak_snr_db(Some(-12.4), Some(-55.0))).as_deref(),
+            Some("-12 dBFS (+43 dB over room)")
+        );
+        assert_eq!(
+            loudness_label(Some(-12.4), peak_snr_db(Some(-12.4), None)).as_deref(),
+            Some("-12 dBFS")
+        );
+        assert_eq!(loudness_label(None, peak_snr_db(None, Some(-55.0))), None);
     }
 
     #[test]

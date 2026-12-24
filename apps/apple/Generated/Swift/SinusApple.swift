@@ -2544,6 +2544,10 @@ public struct AppleEvent: Equatable, Hashable {
     public let peakDbfs: Float?
     public let meanDbfs: Float?
     public let noiseFloorDbfs: Float?
+    /**
+     * Peak over the room floor at onset, dB.
+     */
+    public let peakSnrDb: Float?
     public let modelVersion: String
     public let falsePositive: Bool
     /**
@@ -2565,7 +2569,10 @@ public struct AppleEvent: Equatable, Hashable {
          */originalEventType: AppleEventType,
         /**
          * What the user corrected the event to, if they did.
-         */correctedTo: AppleEventType?, occurredAtEpochMs: Int64, timezoneOffsetMinutes: Int32, durationMs: Int64, confidence: Float, burstCount: Int64, peakDbfs: Float?, meanDbfs: Float?, noiseFloorDbfs: Float?, modelVersion: String, falsePositive: Bool,
+         */correctedTo: AppleEventType?, occurredAtEpochMs: Int64, timezoneOffsetMinutes: Int32, durationMs: Int64, confidence: Float, burstCount: Int64, peakDbfs: Float?, meanDbfs: Float?, noiseFloorDbfs: Float?,
+        /**
+         * Peak over the room floor at onset, dB.
+         */peakSnrDb: Float?, modelVersion: String, falsePositive: Bool,
         /**
          * True only when the PHR has the event and its latest flag/correction.
          */synced: Bool,
@@ -2586,6 +2593,7 @@ public struct AppleEvent: Equatable, Hashable {
         self.peakDbfs = peakDbfs
         self.meanDbfs = meanDbfs
         self.noiseFloorDbfs = noiseFloorDbfs
+        self.peakSnrDb = peakSnrDb
         self.modelVersion = modelVersion
         self.falsePositive = falsePositive
         self.synced = synced
@@ -2620,6 +2628,7 @@ public struct FfiConverterTypeAppleEvent: FfiConverterRustBuffer {
                 peakDbfs: FfiConverterOptionFloat.read(from: &buf),
                 meanDbfs: FfiConverterOptionFloat.read(from: &buf),
                 noiseFloorDbfs: FfiConverterOptionFloat.read(from: &buf),
+                peakSnrDb: FfiConverterOptionFloat.read(from: &buf),
                 modelVersion: FfiConverterString.read(from: &buf),
                 falsePositive: FfiConverterBool.read(from: &buf),
                 synced: FfiConverterBool.read(from: &buf),
@@ -2640,6 +2649,7 @@ public struct FfiConverterTypeAppleEvent: FfiConverterRustBuffer {
         FfiConverterOptionFloat.write(value.peakDbfs, into: &buf)
         FfiConverterOptionFloat.write(value.meanDbfs, into: &buf)
         FfiConverterOptionFloat.write(value.noiseFloorDbfs, into: &buf)
+        FfiConverterOptionFloat.write(value.peakSnrDb, into: &buf)
         FfiConverterString.write(value.modelVersion, into: &buf)
         FfiConverterBool.write(value.falsePositive, into: &buf)
         FfiConverterBool.write(value.synced, into: &buf)
@@ -3773,6 +3783,11 @@ public struct TeachTake: Equatable, Hashable {
      */
     public let separation: Float?
     public let peakDbfs: Float?
+    /**
+     * Peak over the room floor before the take, dB. `None` for older takes and
+     * ones taught on another device.
+     */
+    public let peakSnrDb: Float?
     public let modelVersion: String?
     /**
      * Whether the PHR has this example.
@@ -3794,7 +3809,11 @@ public struct TeachTake: Equatable, Hashable {
          */similarity: Float?,
         /**
          * Same-class similarity minus the closest other class. `None` alongside `similarity`.
-         */separation: Float?, peakDbfs: Float?, modelVersion: String?,
+         */separation: Float?, peakDbfs: Float?,
+        /**
+         * Peak over the room floor before the take, dB. `None` for older takes and
+         * ones taught on another device.
+         */peakSnrDb: Float?, modelVersion: String?,
         /**
          * Whether the PHR has this example.
          */synced: Bool) {
@@ -3803,6 +3822,7 @@ public struct TeachTake: Equatable, Hashable {
         self.similarity = similarity
         self.separation = separation
         self.peakDbfs = peakDbfs
+        self.peakSnrDb = peakSnrDb
         self.modelVersion = modelVersion
         self.synced = synced
     }
@@ -3828,6 +3848,7 @@ public struct FfiConverterTypeTeachTake: FfiConverterRustBuffer {
                 similarity: FfiConverterOptionFloat.read(from: &buf),
                 separation: FfiConverterOptionFloat.read(from: &buf),
                 peakDbfs: FfiConverterOptionFloat.read(from: &buf),
+                peakSnrDb: FfiConverterOptionFloat.read(from: &buf),
                 modelVersion: FfiConverterOptionString.read(from: &buf),
                 synced: FfiConverterBool.read(from: &buf)
         )
@@ -3839,6 +3860,7 @@ public struct FfiConverterTypeTeachTake: FfiConverterRustBuffer {
         FfiConverterOptionFloat.write(value.similarity, into: &buf)
         FfiConverterOptionFloat.write(value.separation, into: &buf)
         FfiConverterOptionFloat.write(value.peakDbfs, into: &buf)
+        FfiConverterOptionFloat.write(value.peakSnrDb, into: &buf)
         FfiConverterOptionString.write(value.modelVersion, into: &buf)
         FfiConverterBool.write(value.synced, into: &buf)
     }
@@ -3871,19 +3893,33 @@ public struct TrainingGroup: Equatable, Hashable {
     public let eventType: AppleEventType
     public let originalEventType: AppleEventType?
     public let createdAt: String
+    /**
+     * Loudness of the exact window this training came from.
+     */
     public let peakDbfs: Float?
+    /**
+     * That peak over the room floor, dB.
+     */
+    public let peakSnrDb: Float?
     public let modelVersion: String?
     public let synced: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(groupId: String, provenance: EnrollmentProvenance, eventType: AppleEventType, originalEventType: AppleEventType?, createdAt: String, peakDbfs: Float?, modelVersion: String?, synced: Bool) {
+    public init(groupId: String, provenance: EnrollmentProvenance, eventType: AppleEventType, originalEventType: AppleEventType?, createdAt: String,
+        /**
+         * Loudness of the exact window this training came from.
+         */peakDbfs: Float?,
+        /**
+         * That peak over the room floor, dB.
+         */peakSnrDb: Float?, modelVersion: String?, synced: Bool) {
         self.groupId = groupId
         self.provenance = provenance
         self.eventType = eventType
         self.originalEventType = originalEventType
         self.createdAt = createdAt
         self.peakDbfs = peakDbfs
+        self.peakSnrDb = peakSnrDb
         self.modelVersion = modelVersion
         self.synced = synced
     }
@@ -3910,6 +3946,7 @@ public struct FfiConverterTypeTrainingGroup: FfiConverterRustBuffer {
                 originalEventType: FfiConverterOptionTypeAppleEventType.read(from: &buf),
                 createdAt: FfiConverterString.read(from: &buf),
                 peakDbfs: FfiConverterOptionFloat.read(from: &buf),
+                peakSnrDb: FfiConverterOptionFloat.read(from: &buf),
                 modelVersion: FfiConverterOptionString.read(from: &buf),
                 synced: FfiConverterBool.read(from: &buf)
         )
@@ -3922,6 +3959,7 @@ public struct FfiConverterTypeTrainingGroup: FfiConverterRustBuffer {
         FfiConverterOptionTypeAppleEventType.write(value.originalEventType, into: &buf)
         FfiConverterString.write(value.createdAt, into: &buf)
         FfiConverterOptionFloat.write(value.peakDbfs, into: &buf)
+        FfiConverterOptionFloat.write(value.peakSnrDb, into: &buf)
         FfiConverterOptionString.write(value.modelVersion, into: &buf)
         FfiConverterBool.write(value.synced, into: &buf)
     }
@@ -5439,6 +5477,19 @@ fileprivate struct FfiConverterSequenceTypeTrainingGroup: FfiConverterRustBuffer
     }
 }
 /**
+ * "-12 dBFS (+43 dB over room)", dropping whatever was not recorded; `None`
+ * when no level was. Exported so every shell words loudness identically.
+ */
+public func loudnessLabel(peakDbfs: Float?, peakSnrDb: Float?) -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_sinus_apple_fn_func_loudness_label(
+        FfiConverterOptionFloat.lower(peakDbfs),
+        FfiConverterOptionFloat.lower(peakSnrDb),uniffiCallStatus
+    )
+})
+}
+/**
  * Samples of lead-in the shell should discard before it starts buffering a
  * take, exported so Swift's countdown and Rust's expectations cannot drift.
  */
@@ -5486,6 +5537,9 @@ private let initializationResult: InitializationResult = {
     let scaffolding_contract_version = ffi_sinus_apple_uniffi_contract_version()
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
+    }
+    if (uniffi_sinus_apple_checksum_func_loudness_label() != 6933) {
+        return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_sinus_apple_checksum_func_teach_countdown_samples() != 54309) {
         return InitializationResult.apiChecksumMismatch

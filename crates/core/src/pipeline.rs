@@ -29,7 +29,9 @@ use crate::gate::{Gate, GateDiagnostics, GateEdge, GateStartupMode};
 use crate::mel::{
     MelFrontend, MelPatch, MelScratch, FRAME_LEN, HOP_LEN, N_MEL, PATCH_FRAMES, PATCH_HOP_FRAMES,
 };
-use crate::session::{DetectedEvent, SessionConfig, Sessionizer, WindowLevels, WindowObservation};
+use crate::session::{
+    power_to_dbfs, DetectedEvent, SessionConfig, Sessionizer, WindowLevels, WindowObservation,
+};
 use crate::types::{Event, EventType, ScoreSource, Source};
 
 /// Pipeline tuning — the per-stage configs (SPEC §4.1).
@@ -267,6 +269,9 @@ impl StreamState {
     ///   session summing across its windows averages each hop precisely once.
     ///   Averaging the full spans instead would double-count every interior hop.
     ///
+    /// `window_mean_dbfs` is the exception: it describes this one patch, so it
+    /// covers the whole span and is never combined across windows.
+    ///
     /// The mean is accumulated as linear power (`10^(dB/10)`); averaging dB
     /// values directly is meaningless. Returns `None` when the span retains no
     /// hops.
@@ -279,6 +284,8 @@ impl StreamState {
         let mut peak_dbfs = f32::NEG_INFINITY;
         let mut power_sum = 0.0f64;
         let mut mean_hops = 0u32;
+        let mut window_power = 0.0f64;
+        let mut window_hops = 0u32;
         let mut floor_dbfs = None;
         let mean_end = (hop_start + stride).min(hop_end);
 
@@ -291,8 +298,11 @@ impl StreamState {
                 floor_dbfs = self.hops_floor.get(rel).copied();
             }
             peak_dbfs = peak_dbfs.max(rms_db);
+            let power = 10f64.powf(rms_db as f64 / 10.0);
+            window_power += power;
+            window_hops += 1;
             if k < mean_end {
-                power_sum += 10f64.powf(rms_db as f64 / 10.0);
+                power_sum += power;
                 mean_hops += 1;
             }
         }
@@ -305,6 +315,7 @@ impl StreamState {
             peak_dbfs,
             power_sum,
             mean_hops,
+            window_mean_dbfs: power_to_dbfs(window_power, window_hops),
             floor_dbfs: floor_dbfs.unwrap_or(peak_dbfs),
         })
     }
@@ -952,6 +963,164 @@ mod tests {
         sig.extend(synth::sine(16_000 * 2, 16_000, 300.0, 0.6)); // 2 s cough burst
         sig.extend(synth::white_noise(16_000, 0.003, 3)); // ~1 s quiet tail
         sig
+    }
+
+    /// Reports cough with a confidence that *falls* as the window gets louder,
+    /// so the winning window is never the loudest one. The embedding identifies
+    /// the patch it came from.
+    struct QuietestWins;
+
+    impl Embedder for QuietestWins {
+        fn embed(&self, patch: &MelPatch, energy_peak: bool) -> Result<WindowFeatures> {
+            let embedding = patch.band_means();
+            let level = embedding.iter().sum::<f32>() / embedding.len() as f32;
+            let mut scores = vec![0.0; crate::classify::embed::AUDIOSET_CLASSES];
+            scores[AudiosetMap::default().cough] = (0.9 - level * 0.05).clamp(0.6, 0.99);
+            Ok(WindowFeatures {
+                audioset_scores: Some(scores),
+                embedding,
+                energy_peak,
+            })
+        }
+
+        fn model_version(&self) -> String {
+            "quietest-wins".to_string()
+        }
+    }
+
+    /// Mean of the hops in `[start, end)` in the power domain, and their peak,
+    /// measured from the raw samples rather than through the pipeline.
+    fn measure(signal: &[f32], hop: usize, start: usize, end: usize) -> (f32, f32) {
+        let powers: Vec<f64> = signal[start * hop..end * hop]
+            .chunks(hop)
+            .map(|h| h.iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / hop as f64)
+            .collect();
+        let db = |power: f64| (10.0 * power.log10()) as f32;
+        let peak = powers.iter().copied().fold(0.0, f64::max);
+        (
+            db(peak),
+            db(powers.iter().sum::<f64>() / powers.len() as f64),
+        )
+    }
+
+    /// The retained embedding and levels are the same window's, end to end:
+    /// both are recomputed here from the raw audio of the winning window, which
+    /// a later, louder, less confident window follows.
+    #[test]
+    fn retained_levels_and_embedding_describe_the_same_window() {
+        let mut signal = synth::white_noise(16_000 * 2, 0.003, 1);
+        signal.extend(synth::sine(16_000, 16_000, 300.0, 0.05));
+        signal.extend(synth::sine(16_000, 16_000, 300.0, 0.7));
+        signal.extend(synth::white_noise(16_000 * 3, 0.003, 2));
+
+        let pipeline = Pipeline::new(PipelineConfig::default(), QuietestWins);
+        let result = pipeline.process(&signal).unwrap();
+        let event = &result.events[0];
+        let loudness = event.embedding_loudness.expect("levels recorded");
+
+        let mut hits = result.windows.iter().filter_map(|w| {
+            let inside = (event.start_ms..=event.end_ms).contains(&w.time_ms);
+            w.hit.filter(|_| inside).map(|hit| (w.time_ms, hit))
+        });
+        let first = hits.next().unwrap();
+        let (winner_ms, _) = hits.fold(first, |best, next| {
+            if next.1.confidence > best.1.confidence {
+                next
+            } else {
+                best
+            }
+        });
+
+        let hop = pipeline.cfg.gate.hop_samples();
+        let hop_start = winner_ms as usize / pipeline.cfg.gate.hop_ms as usize;
+        let hop_end = hop_start + (PATCH_FRAMES * HOP_LEN) / hop;
+        let (peak, mean) = measure(&signal, hop, hop_start, hop_end);
+        assert!((loudness.peak_dbfs - peak).abs() < 0.01, "{loudness:?}");
+        assert!((loudness.mean_dbfs - mean).abs() < 0.01, "{loudness:?}");
+
+        let mut gate = Gate::new(pipeline.cfg.gate.clone());
+        let floor = signal
+            .chunks_exact(hop)
+            .take(hop_start + 1)
+            .map(|samples| gate.process_hop(samples).floor_db)
+            .last();
+        assert_eq!(Some(loudness.noise_floor_dbfs), floor);
+
+        let patch = &pipeline.mel.patches(&signal)[winner_ms as usize / 500];
+        assert_eq!(event.embedding, patch.band_means());
+
+        assert!(
+            event.peak_dbfs.unwrap() > loudness.peak_dbfs + 10.0,
+            "a louder window must follow for this test to mean anything: {event:?}"
+        );
+    }
+
+    /// Collecting levels changes no decision: replaying the pipeline's own hits
+    /// through a sessionizer that never sees a level yields the same events,
+    /// bit for bit, down to which embedding is retained.
+    #[test]
+    fn metadata_collection_does_not_change_decisions() {
+        let sweep = |seed: u64| {
+            let mut signal = synth::white_noise(16_000, 0.003, seed);
+            for step in 0..6u64 {
+                let hz = 200.0 + ((seed * 37 + step * 911) % 5_000) as f32;
+                let amplitude = 0.02 + ((seed * 13 + step * 17) % 60) as f32 / 100.0;
+                signal.extend(synth::sine(12_000, 16_000, hz, amplitude));
+                let gap = 4_000 * (1 + ((seed + step) % 8) as usize);
+                signal.extend(synth::white_noise(gap, 0.003, seed * 100 + step));
+            }
+            signal
+        };
+        // Flush drains a HashMap, so order simultaneous closes before comparing.
+        let bits = |mut events: Vec<DetectedEvent>| {
+            events.sort_by_key(|e| (e.start_ms, e.event_type.as_str()));
+            events
+                .into_iter()
+                .map(|e| {
+                    let embedding: Vec<u32> = e.embedding.iter().map(|x| x.to_bits()).collect();
+                    (
+                        (e.event_type, e.start_ms, e.end_ms, e.duration_ms),
+                        (e.confidence.to_bits(), e.burst_count, embedding),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let mut compared = 0;
+        for signal in (0..8).map(sweep) {
+            let pipeline = Pipeline::new(PipelineConfig::default(), BandHeuristicEmbedder);
+            let result = pipeline.process(&signal).unwrap();
+            assert!(result
+                .events
+                .iter()
+                .all(|event| event.embedding_loudness.is_some()));
+
+            let patches = pipeline.mel.patches(&signal);
+            let mut bare = Sessionizer::new(pipeline.cfg.session.clone());
+            let mut events = Vec::new();
+            for window in &result.windows {
+                let Some(hit) = window.hit else { continue };
+                let patch = &patches[window.time_ms as usize / 500];
+                events.extend(bare.observe(WindowObservation {
+                    event_type: hit.event_type,
+                    confidence: hit.confidence,
+                    timestamp_ms: window.time_ms,
+                    energy_peak: window.energy_peak,
+                    levels: None,
+                    uncertainty: None,
+                    embedding: pipeline.embed_patch(patch, window.energy_peak).unwrap(),
+                }));
+            }
+            events.extend(bare.flush());
+            assert!(events.iter().all(|e| e.embedding_loudness.is_none()));
+
+            compared += events.len();
+            assert_eq!(bits(result.events), bits(events));
+        }
+        assert!(
+            compared >= 8,
+            "too few events to prove anything: {compared}"
+        );
     }
 
     /// THE key invariant (SPEC §1): the same signal fed whole via `process` and

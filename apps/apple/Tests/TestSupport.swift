@@ -18,6 +18,7 @@ func makeEvent(
         peakDbfs: nil,
         meanDbfs: nil,
         noiseFloorDbfs: nil,
+        peakSnrDb: nil,
         modelVersion: "test",
         falsePositive: false,
         synced: false,

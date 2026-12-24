@@ -8,7 +8,11 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 
 use crate::classify::proto::Enrollment;
 use crate::error::{Error, Result};
-use crate::types::{DecisionUncertainty, Event, EventType, RunnerUpClass, ScoreSource, Source};
+use crate::session::DetectedEvent;
+use crate::types::{
+    peak_snr_db, DecisionUncertainty, Event, EventType, RunnerUpClass, ScoreSource, Source,
+    WindowLoudness,
+};
 
 /// "Now", truncated to whole seconds.
 ///
@@ -69,7 +73,14 @@ pub struct StoredEnrollment {
     /// Same-class similarity minus the closest other enrolled class.
     pub separation: Option<f32>,
     /// How loud the take was, dBFS — helps explain a take that matches poorly.
+    /// Absolute level depends on the microphone; compare takes by
+    /// `peak_snr_db` instead.
     pub peak_dbfs: Option<f32>,
+    /// Peak of the embedded window over the room floor before the take, dB.
+    /// `None` for legacy takes and ones recorded on another device.
+    pub peak_snr_db: Option<f32>,
+    /// Device whose microphone captured the take, when recorded.
+    pub capture_device_id: Option<String>,
     pub model_version: Option<String>,
     /// For a negative: the event whose misdetection produced it.
     pub source_event_uuid: Option<String>,
@@ -90,6 +101,8 @@ pub struct EnrollmentSummary {
     /// See [`StoredEnrollment::separation`].
     pub separation: Option<f32>,
     pub peak_dbfs: Option<f32>,
+    /// See [`StoredEnrollment::peak_snr_db`].
+    pub peak_snr_db: Option<f32>,
     pub model_version: Option<String>,
     pub source_event_uuid: Option<String>,
     pub synced: bool,
@@ -115,11 +128,48 @@ pub struct EnrollmentInsert<'a> {
     pub similarity: Option<f32>,
     pub separation: Option<f32>,
     pub peak_dbfs: Option<f32>,
+    pub peak_snr_db: Option<f32>,
+    pub capture_device_id: Option<&'a str>,
     pub model_version: Option<&'a str>,
     pub source_event_uuid: Option<&'a str>,
     /// See [`Enrollment::negative_scoped`] — false (unscoped) for a plain
     /// false-positive report, true for the negative half of a correction.
     pub negative_scoped: bool,
+}
+
+/// An event embedding to retain, with what is known about the exact window and
+/// device that produced it.
+#[derive(Debug, Clone, Copy)]
+pub struct EventEmbeddingInsert<'a> {
+    pub event_uuid: &'a str,
+    pub embedding: &'a [f32],
+    /// The embedded window's own loudness — never the event-wide levels.
+    pub loudness: Option<WindowLoudness>,
+    pub model_version: Option<&'a str>,
+    pub capture_device_id: Option<&'a str>,
+}
+
+impl<'a> EventEmbeddingInsert<'a> {
+    /// Everything to retain for a detection persisted as `event`.
+    pub fn from_detection(event: &'a Event, detected: &'a DetectedEvent) -> Self {
+        EventEmbeddingInsert {
+            event_uuid: &event.uuid,
+            embedding: &detected.embedding,
+            loudness: detected.embedding_loudness,
+            model_version: Some(&event.model_version),
+            capture_device_id: Some(&event.device_id),
+        }
+    }
+}
+
+/// A retained event embedding and its window metadata. Rows written before the
+/// metadata existed have `None` throughout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredEventEmbedding {
+    pub embedding: Vec<f32>,
+    pub loudness: Option<WindowLoudness>,
+    pub model_version: Option<String>,
+    pub capture_device_id: Option<String>,
 }
 
 /// The one canonical feedback state owned by an event.
@@ -162,6 +212,7 @@ pub struct EventFeedback {
     pub embedding: Option<Vec<f32>>,
     pub embedding_dim: Option<usize>,
     pub model_version: Option<String>,
+    /// Loudness of the exact window behind `embedding`, not of the whole event.
     pub peak_dbfs: Option<f32>,
     pub mean_dbfs: Option<f32>,
     pub noise_floor_dbfs: Option<f32>,
@@ -216,6 +267,8 @@ pub struct TrainingGroup {
     pub original_class: Option<EventType>,
     pub created_at: String,
     pub peak_dbfs: Option<f32>,
+    /// Peak over the room floor, dB.
+    pub peak_snr_db: Option<f32>,
     pub model_version: Option<String>,
     pub synced: bool,
 }
@@ -540,10 +593,29 @@ impl Store {
                    AND deleted = 0;",
             ),
             (
+                // Loudness, model and device of the exact window behind each
+                // retained embedding, and peak SNR for guided takes.
+                //
+                // Existing rows keep NULLs. The levels on `events` describe the
+                // whole event, not the embedded window, so copying them here
+                // would invent provenance. Only the dimension is derivable.
+                12,
+                "ALTER TABLE event_embeddings ADD COLUMN embedding_dim INTEGER NULL;
+                 ALTER TABLE event_embeddings ADD COLUMN model_version TEXT NULL;
+                 ALTER TABLE event_embeddings ADD COLUMN peak_dbfs REAL NULL;
+                 ALTER TABLE event_embeddings ADD COLUMN mean_dbfs REAL NULL;
+                 ALTER TABLE event_embeddings ADD COLUMN noise_floor_dbfs REAL NULL;
+                 ALTER TABLE event_embeddings ADD COLUMN capture_device_id TEXT NULL;
+                 UPDATE event_embeddings SET embedding_dim = length(embedding) / 4
+                  WHERE length(embedding) > 0 AND length(embedding) % 4 = 0;
+                 ALTER TABLE enrollment_examples ADD COLUMN peak_snr_db REAL NULL;
+                 ALTER TABLE enrollment_examples ADD COLUMN capture_device_id TEXT NULL;",
+            ),
+            (
                 // How contested each decision was, from the window that supplied
                 // its confidence. `win_source` is set whenever the rest was
                 // measured, so NULL there marks an event from before this.
-                12,
+                14,
                 "ALTER TABLE events ADD COLUMN runner_up_class TEXT NULL;
                  ALTER TABLE events ADD COLUMN runner_up_score REAL NULL;
                  ALTER TABLE events ADD COLUMN decision_margin REAL NULL;
@@ -929,14 +1001,7 @@ impl Store {
 
         // Lookup order is contractual: the still-retained event embedding wins,
         // then the canonical document, then a legacy source-derived row.
-        let retained: Option<Vec<u8>> = tx
-            .query_row(
-                "SELECT embedding FROM event_embeddings
-                  WHERE uuid = ?1 AND length(embedding) > 0 AND length(embedding) % 4 = 0",
-                params![event_uuid],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let retained = Self::event_embedding_from(&tx, event_uuid)?;
         let legacy_embedding: Option<(Vec<u8>, Option<String>)> = tx
             .query_row(
                 "SELECT embedding, model_version FROM enrollment_examples
@@ -951,23 +1016,47 @@ impl Store {
             .as_ref()
             .and_then(|feedback| feedback.embedding.as_deref().map(f32_to_blob));
         let embedding_blob = retained
-            .clone()
+            .as_ref()
+            .map(|retained| f32_to_blob(&retained.embedding))
             .or(previous_blob)
             .or_else(|| legacy_embedding.as_ref().map(|(blob, _)| blob.clone()));
-        let model_version = if retained.is_some() {
-            Some(event.model_version)
-        } else if previous
+        // Model, levels and capture device describe the embedding, so all of
+        // them follow whichever source supplied it — never a mix. The event row
+        // backstops only what holds for the whole event (model, device).
+        let previous_with_embedding = previous
             .as_ref()
-            .is_some_and(|feedback| feedback.embedding.is_some())
-        {
-            previous
-                .as_ref()
-                .and_then(|feedback| feedback.model_version.clone())
+            .filter(|feedback| feedback.embedding.is_some());
+        let (model_version, levels, capture_device_id) = if let Some(retained) = retained {
+            let loudness = retained.loudness;
+            (
+                retained.model_version.or(Some(event.model_version)),
+                [
+                    loudness.map(|l| l.peak_dbfs),
+                    loudness.map(|l| l.mean_dbfs),
+                    loudness.map(|l| l.noise_floor_dbfs),
+                ],
+                retained.capture_device_id,
+            )
+        } else if let Some(feedback) = previous_with_embedding {
+            (
+                feedback.model_version.clone(),
+                [
+                    feedback.peak_dbfs,
+                    feedback.mean_dbfs,
+                    feedback.noise_floor_dbfs,
+                ],
+                feedback.capture_device_id.clone(),
+            )
         } else {
-            legacy_embedding
+            let version = legacy_embedding
                 .as_ref()
-                .and_then(|(_, version)| version.clone())
+                .and_then(|(_, version)| version.clone());
+            let device = previous
+                .as_ref()
+                .and_then(|feedback| feedback.capture_device_id.clone());
+            (version, [None; 3], device)
         };
+        let capture_device_id = capture_device_id.unwrap_or(event.device_id);
 
         let canonical_changed = previous.as_ref().is_none_or(|feedback| {
             feedback.state != input.desired_state || feedback.target_class != input.target_class
@@ -992,7 +1081,6 @@ impl Store {
         let now = flag_stamp();
 
         if should_write_document && document_changed {
-            let previous_levels = previous.as_ref();
             tx.execute(
                 "INSERT INTO event_feedback
                     (event_uuid, state, target_class, embedding, embedding_dim,
@@ -1022,12 +1110,10 @@ impl Store {
                     embedding_blob,
                     embedding_blob.as_ref().map(|blob| (blob.len() / 4) as i64),
                     model_version,
-                    previous_levels.and_then(|feedback| feedback.peak_dbfs),
-                    previous_levels.and_then(|feedback| feedback.mean_dbfs),
-                    previous_levels.and_then(|feedback| feedback.noise_floor_dbfs),
-                    previous_levels
-                        .and_then(|feedback| feedback.capture_device_id.as_deref())
-                        .unwrap_or(&event.device_id),
+                    levels[0],
+                    levels[1],
+                    levels[2],
+                    capture_device_id,
                     input.actor_device_id,
                     now,
                 ],
@@ -1459,14 +1545,73 @@ impl Store {
     /// enrolling a reported false positive as a negative example). Skips empty
     /// embeddings — the heuristic backbone can produce none worth keeping.
     pub fn put_event_embedding(&self, uuid: &str, embedding: &[f32]) -> Result<()> {
-        if embedding.is_empty() {
+        self.put_event_embedding_full(EventEmbeddingInsert {
+            event_uuid: uuid,
+            embedding,
+            loudness: None,
+            model_version: None,
+            capture_device_id: None,
+        })
+    }
+
+    /// Retain an event embedding together with its window's loudness, model and
+    /// capture device. Skips empty embeddings, as above.
+    pub fn put_event_embedding_full(&self, insert: EventEmbeddingInsert<'_>) -> Result<()> {
+        if insert.embedding.is_empty() {
             return Ok(());
         }
         self.conn.execute(
-            "INSERT OR REPLACE INTO event_embeddings (uuid, embedding) VALUES (?1, ?2)",
-            params![uuid, f32_to_blob(embedding)],
+            "INSERT OR REPLACE INTO event_embeddings
+                (uuid, embedding, embedding_dim, model_version, peak_dbfs, mean_dbfs,
+                 noise_floor_dbfs, capture_device_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                insert.event_uuid,
+                f32_to_blob(insert.embedding),
+                insert.embedding.len() as i64,
+                insert.model_version,
+                insert.loudness.map(|l| l.peak_dbfs),
+                insert.loudness.map(|l| l.mean_dbfs),
+                insert.loudness.map(|l| l.noise_floor_dbfs),
+                insert.capture_device_id,
+            ],
         )?;
         Ok(())
+    }
+
+    /// The retained embedding for an event with its window metadata.
+    pub fn event_embedding(&self, uuid: &str) -> Result<Option<StoredEventEmbedding>> {
+        Self::event_embedding_from(&self.conn, uuid)
+    }
+
+    fn event_embedding_from(conn: &Connection, uuid: &str) -> Result<Option<StoredEventEmbedding>> {
+        Ok(conn
+            .query_row(
+                "SELECT embedding, model_version, peak_dbfs, mean_dbfs, noise_floor_dbfs,
+                        capture_device_id
+                   FROM event_embeddings
+                  WHERE uuid = ?1 AND length(embedding) > 0 AND length(embedding) % 4 = 0",
+                params![uuid],
+                |row| {
+                    let blob: Vec<u8> = row.get("embedding")?;
+                    let peak: Option<f32> = row.get("peak_dbfs")?;
+                    let mean: Option<f32> = row.get("mean_dbfs")?;
+                    let floor: Option<f32> = row.get("noise_floor_dbfs")?;
+                    Ok(StoredEventEmbedding {
+                        embedding: blob_to_f32(&blob),
+                        loudness: peak.zip(mean).zip(floor).map(
+                            |((peak_dbfs, mean_dbfs), noise_floor_dbfs)| WindowLoudness {
+                                peak_dbfs,
+                                mean_dbfs,
+                                noise_floor_dbfs,
+                            },
+                        ),
+                        model_version: row.get("model_version")?,
+                        capture_device_id: row.get("capture_device_id")?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     /// The stored embedding for an event, if one was retained.
@@ -1665,6 +1810,8 @@ impl Store {
             similarity,
             separation,
             peak_dbfs: None,
+            peak_snr_db: None,
+            capture_device_id: None,
             model_version: None,
             source_event_uuid: None,
             negative_scoped: false,
@@ -1678,8 +1825,9 @@ impl Store {
         self.conn.execute(
             "INSERT INTO enrollment_examples
                 (uuid, class, embedding, is_negative, created_at, similarity, separation,
-                 peak_dbfs, model_version, source_event_uuid, negative_scoped)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 peak_dbfs, model_version, source_event_uuid, negative_scoped, peak_snr_db,
+                 capture_device_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 uuid.as_bytes().as_slice(),
                 insert.class.as_str(),
@@ -1692,6 +1840,8 @@ impl Store {
                 insert.model_version,
                 insert.source_event_uuid,
                 insert.negative_scoped as i64,
+                insert.peak_snr_db,
+                insert.capture_device_id,
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
@@ -1702,7 +1852,8 @@ impl Store {
     pub fn enrollments(&self) -> Result<Vec<StoredEnrollment>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, uuid, class, embedding, is_negative, created_at, similarity, separation,
-                    peak_dbfs, model_version, source_event_uuid, synced_at, negative_scoped
+                    peak_dbfs, model_version, source_event_uuid, synced_at, negative_scoped,
+                    peak_snr_db, capture_device_id
              FROM enrollment_examples WHERE deleted = 0 ORDER BY id",
         )?;
         let rows = stmt.query_map([], Self::row_to_enrollment)?;
@@ -1717,7 +1868,8 @@ impl Store {
     pub fn enrollment_summaries(&self) -> Result<Vec<EnrollmentSummary>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, class, is_negative, created_at, similarity, separation, peak_dbfs,
-                    model_version, source_event_uuid, synced_at IS NOT NULL
+                    model_version, source_event_uuid, synced_at IS NOT NULL,
+                    peak_snr_db
              FROM enrollment_examples WHERE deleted = 0 ORDER BY id",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -1735,6 +1887,7 @@ impl Store {
                 model_version: row.get(7)?,
                 source_event_uuid: row.get(8)?,
                 synced: row.get(9)?,
+                peak_snr_db: row.get(10)?,
             }))
         })?;
         Ok(rows
@@ -1839,6 +1992,7 @@ impl Store {
                 original_class: None,
                 created_at: stored.created_at,
                 peak_dbfs: stored.peak_dbfs,
+                peak_snr_db: stored.peak_snr_db,
                 model_version: stored.model_version,
                 synced: stored.synced,
             });
@@ -1847,7 +2001,8 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT feedback.event_uuid, feedback.state, feedback.target_class,
                     events.event_type, feedback.feedback_updated_at,
-                    feedback.peak_dbfs, feedback.model_version, feedback.synced_at
+                    feedback.peak_dbfs, feedback.model_version, feedback.synced_at,
+                    feedback.noise_floor_dbfs
                FROM event_feedback feedback
                JOIN events ON events.uuid = feedback.event_uuid
               WHERE feedback.state != 'none'
@@ -1879,13 +2034,15 @@ impl Store {
                 ),
                 _ => return Ok(None),
             };
+            let peak_dbfs: Option<f32> = row.get(5)?;
             Ok(Some(TrainingGroup {
                 group_id: row.get(0)?,
                 provenance,
                 class,
                 original_class: group_original,
                 created_at: row.get(4)?,
-                peak_dbfs: row.get(5)?,
+                peak_dbfs,
+                peak_snr_db: peak_snr_db(peak_dbfs, row.get(8)?),
                 model_version: row.get(6)?,
                 synced: row.get::<_, Option<String>>(7)?.is_some(),
             }))
@@ -1923,6 +2080,8 @@ impl Store {
             similarity: row.get("similarity")?,
             separation: row.get("separation")?,
             peak_dbfs: row.get("peak_dbfs")?,
+            peak_snr_db: row.get("peak_snr_db")?,
+            capture_device_id: row.get("capture_device_id")?,
             model_version: row.get("model_version")?,
             source_event_uuid: row.get("source_event_uuid")?,
             synced: synced_at.is_some(),
@@ -2033,7 +2192,8 @@ impl Store {
     pub fn pending_enrollments(&self, limit: usize) -> Result<Vec<StoredEnrollment>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, uuid, class, embedding, is_negative, created_at, similarity, separation,
-                    peak_dbfs, model_version, source_event_uuid, synced_at, negative_scoped
+                    peak_dbfs, model_version, source_event_uuid, synced_at, negative_scoped,
+                    peak_snr_db, capture_device_id
              FROM enrollment_examples
              WHERE deleted = 0 AND synced_at IS NULL AND source_event_uuid IS NULL
              ORDER BY id",
@@ -2228,14 +2388,190 @@ mod tests {
         }
     }
 
+    /// Recreate the on-disk schema as it was after migration `version`. Undoes
+    /// newest-first, so a new migration needs only its own entry at the top.
+    fn rewind_schema_to(store: &Store, version: i64) {
+        let undo: &[(i64, &str)] = &[
+            (
+                14,
+                "ALTER TABLE events DROP COLUMN runner_up_class;
+                 ALTER TABLE events DROP COLUMN runner_up_score;
+                 ALTER TABLE events DROP COLUMN decision_margin;
+                 ALTER TABLE events DROP COLUMN win_source;",
+            ),
+            (
+                12,
+                "ALTER TABLE event_embeddings DROP COLUMN embedding_dim;
+                 ALTER TABLE event_embeddings DROP COLUMN model_version;
+                 ALTER TABLE event_embeddings DROP COLUMN peak_dbfs;
+                 ALTER TABLE event_embeddings DROP COLUMN mean_dbfs;
+                 ALTER TABLE event_embeddings DROP COLUMN noise_floor_dbfs;
+                 ALTER TABLE event_embeddings DROP COLUMN capture_device_id;
+                 ALTER TABLE enrollment_examples DROP COLUMN peak_snr_db;
+                 ALTER TABLE enrollment_examples DROP COLUMN capture_device_id;",
+            ),
+            (
+                11,
+                "DROP TABLE event_feedback;
+                 DROP INDEX idx_enroll_source_event;",
+            ),
+        ];
+        for (undone, sql) in undo.iter().filter(|(v, _)| *v > version) {
+            store.conn.execute_batch(sql).unwrap();
+            store
+                .conn
+                .execute(
+                    "DELETE FROM schema_migrations WHERE version = ?1",
+                    params![undone],
+                )
+                .unwrap();
+        }
+        assert_eq!(store.schema_version().unwrap(), version);
+    }
+
     #[test]
     fn migrations_apply_and_are_idempotent() {
-        let store = Store::open_in_memory().unwrap();
-        assert_eq!(store.schema_version().unwrap(), 12);
+        let mut store = Store::open_in_memory().unwrap();
+        let latest = store.schema_version().unwrap();
+        // Contiguous: a gap would mean a migration was skipped.
+        let applied: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(applied, latest);
         // Re-running migrate on the same connection is a no-op.
-        let mut store = store;
         store.migrate().unwrap();
-        assert_eq!(store.schema_version().unwrap(), 12);
+        assert_eq!(store.schema_version().unwrap(), latest);
+    }
+
+    const WINDOW: WindowLoudness = WindowLoudness {
+        peak_dbfs: -21.5,
+        mean_dbfs: -29.25,
+        noise_floor_dbfs: -52.75,
+    };
+
+    fn levels_of(feedback: &EventFeedback) -> [Option<f32>; 3] {
+        [
+            feedback.peak_dbfs,
+            feedback.mean_dbfs,
+            feedback.noise_floor_dbfs,
+        ]
+    }
+
+    /// Window levels, model and capture device reach the canonical feedback
+    /// document unchanged, distinct from the event-wide levels, and outlive the
+    /// short-lived event embedding through a later re-correction.
+    #[test]
+    fn window_metadata_survives_persistence_and_feedback_derivation() {
+        let store = Store::open_in_memory().unwrap();
+        let event = sample_event("measured");
+        store.insert_event(&event).unwrap();
+        store
+            .put_event_embedding_full(EventEmbeddingInsert {
+                event_uuid: &event.uuid,
+                embedding: &[0.1, 0.2],
+                loudness: Some(WINDOW),
+                model_version: Some("backbone@7"),
+                capture_device_id: Some("mic-device"),
+            })
+            .unwrap();
+        let retained = store.event_embedding(&event.uuid).unwrap().unwrap();
+        assert_eq!(retained.embedding, vec![0.1, 0.2]);
+        assert_eq!(retained.loudness, Some(WINDOW));
+
+        let measured = [Some(-21.5), Some(-29.25), Some(-52.75)];
+        let check = |target| {
+            store
+                .apply_event_feedback(
+                    &event.uuid,
+                    feedback_input(EventFeedbackState::Corrected, Some(target)),
+                )
+                .unwrap();
+            let feedback = store.event_feedback(&event.uuid).unwrap().unwrap();
+            assert_eq!(feedback.target_class, Some(target));
+            assert_eq!(levels_of(&feedback), measured);
+            assert_eq!(feedback.embedding_dim, Some(2));
+            assert_eq!(feedback.model_version.as_deref(), Some("backbone@7"));
+            assert_eq!(feedback.capture_device_id.as_deref(), Some("mic-device"));
+            assert_eq!(feedback.actor_device_id, "actor-device");
+        };
+        check(EventType::Hawk);
+        store.delete_event_embedding(&event.uuid).unwrap();
+        check(EventType::NoseBlow);
+
+        let group = &store.training_groups().unwrap()[0];
+        assert_eq!(group.peak_dbfs, Some(-21.5));
+        assert_eq!(group.peak_snr_db, Some(31.25));
+
+        store.clear_all_event_feedback("actor-device").unwrap();
+        let cleared = store.event_feedback(&event.uuid).unwrap().unwrap();
+        assert_eq!(levels_of(&cleared), measured);
+        // The event keeps its own, session-wide levels.
+        let stored = store.get_event(&event.uuid).unwrap().unwrap();
+        assert_eq!(stored.peak_dbfs, event.peak_dbfs);
+    }
+
+    /// Rows from before migration 12 gain no invented levels, and remain fully
+    /// usable for feedback even though their event has event-wide levels.
+    #[test]
+    fn migration_leaves_unknown_window_metadata_null() {
+        let mut store = Store::open_in_memory().unwrap();
+        let event = sample_event("legacy");
+        assert!(event.peak_dbfs.is_some());
+        store.insert_event(&event).unwrap();
+        store
+            .add_enrollment(EventType::Hawk, &[0.8, 0.2, 0.0], false)
+            .unwrap();
+        rewind_schema_to(&store, 11);
+        store
+            .conn
+            .execute(
+                "INSERT INTO event_embeddings (uuid, embedding) VALUES (?1, ?2)",
+                params![event.uuid, f32_to_blob(&[0.1, 0.2, 0.3])],
+            )
+            .unwrap();
+        store.migrate().unwrap();
+
+        assert_eq!(
+            store.event_embedding(&event.uuid).unwrap().unwrap(),
+            StoredEventEmbedding {
+                embedding: vec![0.1, 0.2, 0.3],
+                loudness: None,
+                model_version: None,
+                capture_device_id: None,
+            }
+        );
+        let dimension: Option<i64> = store
+            .conn
+            .query_row("SELECT embedding_dim FROM event_embeddings", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(dimension, Some(3));
+        let take = &store.enrollments().unwrap()[0];
+        assert_eq!(take.peak_snr_db, None);
+        assert_eq!(take.capture_device_id, None);
+
+        let result = store
+            .apply_event_feedback(
+                &event.uuid,
+                feedback_input(EventFeedbackState::FalsePositive, None),
+            )
+            .unwrap();
+        assert!(result.embedding_available && result.classifier_changed);
+        let feedback = store.event_feedback(&event.uuid).unwrap().unwrap();
+        assert_eq!(levels_of(&feedback), [None; 3]);
+        // Both hold for the whole event, so the event row can supply them.
+        assert_eq!(
+            feedback.model_version.as_deref(),
+            Some(event.model_version.as_str())
+        );
+        assert_eq!(
+            feedback.capture_device_id.as_deref(),
+            Some(event.device_id.as_str())
+        );
+        let groups = store.training_groups().unwrap();
+        assert!(groups.iter().all(|group| group.peak_snr_db.is_none()));
     }
 
     #[test]
@@ -2376,6 +2712,8 @@ mod tests {
                 similarity: None,
                 separation: None,
                 peak_dbfs: None,
+                peak_snr_db: None,
+                capture_device_id: None,
                 model_version: Some("legacy"),
                 source_event_uuid: Some("rollback"),
                 negative_scoped: false,
@@ -2473,6 +2811,8 @@ mod tests {
                     similarity: None,
                     separation: None,
                     peak_dbfs: None,
+                    peak_snr_db: None,
+                    capture_device_id: None,
                     model_version: Some("legacy-unsynced"),
                     source_event_uuid: Some("legacy-event"),
                     negative_scoped: false,
@@ -2486,6 +2826,8 @@ mod tests {
                     similarity: None,
                     separation: None,
                     peak_dbfs: None,
+                    peak_snr_db: None,
+                    capture_device_id: None,
                     model_version: Some("legacy-synced"),
                     source_event_uuid: Some("legacy-event"),
                     negative_scoped: true,
@@ -2517,19 +2859,7 @@ mod tests {
                 .unwrap();
             assert!(guided > 0);
 
-            // Recreate the on-disk state immediately before migration 11.
-            store
-                .conn
-                .execute_batch(
-                    "DROP TABLE event_feedback;
-                     DROP INDEX idx_enroll_source_event;
-                     ALTER TABLE events DROP COLUMN runner_up_class;
-                     ALTER TABLE events DROP COLUMN runner_up_score;
-                     ALTER TABLE events DROP COLUMN decision_margin;
-                     ALTER TABLE events DROP COLUMN win_source;
-                     DELETE FROM schema_migrations WHERE version >= 11;",
-                )
-                .unwrap();
+            rewind_schema_to(&store, 10);
         }
         {
             let store = Store::open(&path).unwrap();
@@ -2693,6 +3023,7 @@ mod tests {
                 similarity: stored.similarity,
                 separation: stored.separation,
                 peak_dbfs: stored.peak_dbfs,
+                peak_snr_db: stored.peak_snr_db,
                 model_version: stored.model_version,
                 source_event_uuid: stored.source_event_uuid,
                 synced: stored.synced,
