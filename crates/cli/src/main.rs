@@ -20,7 +20,7 @@ use sinus_core::mel::{loudest_patch, MelPatch};
 use sinus_core::pipeline::{Pipeline, PipelineConfig, PipelineResult, StreamingPipeline};
 use sinus_core::store::Store;
 use sinus_core::synth;
-use sinus_core::types::EventType;
+use sinus_core::types::{loudness_label, peak_snr_db, EventType};
 
 const PROTOTYPE_SIM_THRESHOLD: f32 = 0.65;
 const PROTOTYPE_NEGATIVE_MARGIN: f32 = 0.05;
@@ -221,6 +221,15 @@ fn cmd_classify(args: &[String]) -> Result<(), String> {
             e.confidence,
             e.burst_count
         );
+        let event_loudness =
+            loudness_label(e.peak_dbfs, peak_snr_db(e.peak_dbfs, e.noise_floor_dbfs));
+        let window_loudness = e.embedding_loudness.and_then(|w| {
+            let peak = Some(w.peak_dbfs);
+            loudness_label(peak, peak_snr_db(peak, Some(w.noise_floor_dbfs)))
+        });
+        if let Some((event, window)) = event_loudness.zip(window_loudness) {
+            println!("    loudness: event {event}, best window {window}");
+        }
     }
     Ok(())
 }
