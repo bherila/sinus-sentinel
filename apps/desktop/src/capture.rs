@@ -18,7 +18,7 @@ use sinus_core::classify::embed::{BandHeuristicEmbedder, Embedder, WindowFeature
 use sinus_core::error::Result as CoreResult;
 use sinus_core::mel::MelPatch;
 use sinus_core::pipeline::{EventContext, PipelineConfig, StreamingPipeline};
-use sinus_core::store::Store;
+use sinus_core::store::{EventEmbeddingInsert, Store};
 use sinus_core::types::Source;
 
 use sinus_app::monitor::prototypes_from_store;
@@ -245,7 +245,10 @@ fn run(db_path: PathBuf, shared: SharedStatus) -> Result<(), String> {
 
         if teach_capture.is_none() {
             if let Some(class) = shared.take_teach_request() {
-                teach_capture = Some(TakeBuffer::new(class));
+                teach_capture = Some(TakeBuffer::new(
+                    class,
+                    pipeline.gate_diagnostics().room_floor_dbfs(),
+                ));
             }
         }
 
@@ -301,13 +304,21 @@ fn run(db_path: PathBuf, shared: SharedStatus) -> Result<(), String> {
                 }
                 // Kept locally only (never uploaded) so a false-positive report
                 // can enroll this exact sound as a negative example.
-                let _ = store.put_event_embedding(&event.uuid, &detected.embedding);
+                let _ = store.put_event_embedding_full(EventEmbeddingInsert::from_detection(
+                    &event, detected,
+                ));
             }
         }
 
         if teach_capture.as_ref().is_some_and(TakeBuffer::is_complete) {
             let capture = teach_capture.take().expect("checked above");
-            match teach::enroll_take(&store, &pipeline, capture.class(), capture.samples()) {
+            match teach::enroll_take(
+                &store,
+                &pipeline,
+                capture.class(),
+                capture.samples(),
+                capture.room_floor_dbfs(),
+            ) {
                 Ok(result) => {
                     pipeline
                         .set_prototypes(prototypes_from_store(&store).map_err(|e| e.to_string())?);

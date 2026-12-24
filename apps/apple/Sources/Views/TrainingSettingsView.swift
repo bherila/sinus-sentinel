@@ -49,7 +49,10 @@ struct TrainingSettingsView: View {
 
                     ForEach(Array(classTraining.takes.enumerated()), id: \.element.id) { index, take in
                         HStack {
-                            Text("Take \(index + 1) • \(formattedTakeTime(take.createdAt))")
+                            VStack(alignment: .leading) {
+                                Text("Take \(index + 1) • \(formattedTakeTime(take.createdAt))")
+                                loudnessText(peakDbfs: take.peakDbfs, peakSnrDb: take.peakSnrDb)
+                            }
                             Spacer()
                             if let similarity = take.similarity, let separation = take.separation {
                                 Text("repeat \(String(format: "%.2f", similarity)) • separation \(String(format: "%+.2f", separation))")
@@ -83,7 +86,10 @@ struct TrainingSettingsView: View {
                 } else {
                     ForEach(feedbackGroups, id: \.groupId) { group in
                         HStack {
-                            Text("\(feedbackDescription(group)) • \(formattedTakeTime(group.createdAt))")
+                            VStack(alignment: .leading) {
+                                Text("\(feedbackDescription(group)) • \(formattedTakeTime(group.createdAt))")
+                                loudnessText(peakDbfs: group.peakDbfs, peakSnrDb: group.peakSnrDb)
+                            }
                             Spacer()
                             syncIndicator(group.synced)
                             Button("Remove") {
@@ -232,6 +238,15 @@ struct TrainingSettingsView: View {
             .foregroundStyle(synced ? .green : .secondary)
             .help(synced ? "Uploaded to the PHR" : "Waiting to upload the event or its latest change")
             .accessibilityLabel(synced ? "Uploaded" : "Upload pending")
+    }
+
+    /// Nothing at all for training recorded before levels were kept.
+    @ViewBuilder
+    private func loudnessText(peakDbfs: Float?, peakSnrDb: Float?) -> some View {
+        if let loudness = loudnessLabel(peakDbfs: peakDbfs, peakSnrDb: peakSnrDb) {
+            Text(loudness)
+                .foregroundStyle(.secondary)
+        }
     }
 
     private func formattedTakeTime(_ createdAt: String) -> String {

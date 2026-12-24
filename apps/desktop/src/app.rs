@@ -10,7 +10,7 @@ use eframe::egui;
 use egui_plot::{Bar, BarChart, Legend, Plot};
 use sinus_core::store::{EnrollmentSummary, Store};
 use sinus_core::sync::Mode;
-use sinus_core::types::{Event, EventType};
+use sinus_core::types::{loudness_label, Event, EventType};
 
 use crate::shared::{ModelStatus, SharedStatus, TeachState};
 use sinus_app::instance::InstanceGuard;
@@ -689,8 +689,8 @@ impl SinusApp {
                             text.push_str(&format!(" (was {})", label(original)));
                         }
                         text.push_str(&format!("  conf {:.2}  x{}", e.confidence, e.burst_count));
-                        if let Some(peak) = e.peak_dbfs {
-                            text.push_str(&format!("  {peak:.0} dBFS"));
+                        if let Some(loudness) = loudness_label(e.peak_dbfs, e.peak_snr_db()) {
+                            text.push_str(&format!("  {loudness}"));
                         }
 
                         let mut rich = egui::RichText::new(text);
@@ -898,6 +898,11 @@ impl SinusApp {
                                     _ => {
                                         ui.label("baseline take");
                                     }
+                                }
+                                if let Some(loudness) =
+                                    loudness_label(stored.peak_dbfs, stored.peak_snr_db)
+                                {
+                                    ui.weak(loudness);
                                 }
                                 if ui.add_enabled(!busy, egui::Button::new("Remove")).clicked() {
                                     self.pending_enrollment_action = Some(EnrollmentAction::One {
