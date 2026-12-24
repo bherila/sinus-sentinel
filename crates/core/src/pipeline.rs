@@ -34,11 +34,7 @@ use crate::mel::{
 use crate::session::{
     power_to_dbfs, DetectedEvent, SessionConfig, Sessionizer, WindowLevels, WindowObservation,
 };
-<<<<<<< HEAD
 use crate::types::{peak_snr_db, Event, EventType, Source};
-=======
-use crate::types::{Event, EventType, Source};
->>>>>>> origin/main
 
 /// Pipeline tuning — the per-stage configs (SPEC §4.1).
 #[derive(Debug, Clone, Default)]
