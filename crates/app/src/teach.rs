@@ -5,12 +5,15 @@
 //! mislabel training quality (calling a class "ready" on one platform and not
 //! the other) even though both read the same store.
 
+use std::collections::HashMap;
+
 use sinus_core::classify::embed::Embedder;
 use sinus_core::classify::proto::PrototypeMatcher;
+use sinus_core::classify::takes::{most_redundant, Take};
 use sinus_core::error::{Error, Result};
 use sinus_core::mel::{loudest_patch, loudest_window};
 use sinus_core::pipeline::StreamingPipeline;
-use sinus_core::store::{EnrollmentInsert, EnrollmentSummary, Store};
+use sinus_core::store::{EnrollmentInsert, EnrollmentSummary, Store, StoredEnrollment};
 use sinus_core::types::{peak_snr_db, EventType, SAMPLE_RATE};
 
 use crate::monitor::{PROTOTYPE_NEGATIVE_MARGIN, PROTOTYPE_SIM_THRESHOLD};
@@ -20,8 +23,8 @@ use crate::monitor::{PROTOTYPE_NEGATIVE_MARGIN, PROTOTYPE_SIM_THRESHOLD};
 pub const TEACH_COUNTDOWN_SAMPLES: usize = SAMPLE_RATE as usize;
 /// Length of one recorded take.
 pub const TEACH_TAKE_SAMPLES: usize = SAMPLE_RATE as usize * 3;
-/// Takes needed before a personalized class is eligible to fire on its own —
-/// matches `proto::MIN_POSITIVE_EXAMPLES`, kept as its own constant here so
+/// Takes needed before a personalized class is eligible to fire on its own,
+/// near-duplicates counting once — matches `proto::MIN_POSITIVE_EXAMPLES`, kept as its own constant here so
 /// Teach-mode UI copy doesn't have to reach into the matcher internals.
 pub const MIN_TAKES: usize = 3;
 /// Same-class repeat similarity a take must clear to count as "good".
@@ -89,6 +92,8 @@ impl TakeBuffer {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TeachResult {
     pub class: EventType,
+    /// Positive examples of the class that count toward activation, this take
+    /// included. Near-duplicate takes count once.
     pub examples: usize,
     /// Negative when this was the class's first take — no validation possible
     /// against a prototype that does not exist yet.
@@ -100,6 +105,34 @@ pub struct TeachResult {
     pub peak_snr_db: Option<f32>,
     /// Where the class stands now that this take is stored.
     pub status: ClassStatus,
+    /// What else saving it did, when it was not simply added.
+    pub note: Option<TakeNote>,
+}
+
+/// What saving a take did beyond adding it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakeNote {
+    /// It took the place of the earlier take it nearly repeats.
+    ReplacedDuplicate,
+    /// The class was full, so its most redundant earlier take was removed.
+    ReplacedMostRedundant,
+    /// It was kept beside the earlier take it nearly repeats.
+    KeptDuplicate,
+}
+
+impl TakeNote {
+    /// How every shell words it, after the saved message.
+    pub fn text(self) -> &'static str {
+        match self {
+            TakeNote::ReplacedDuplicate => "It replaced the earlier, nearly identical take.",
+            TakeNote::ReplacedMostRedundant => {
+                "This class was full, so its most redundant earlier take was removed."
+            }
+            TakeNote::KeptDuplicate => {
+                "It and the nearly identical earlier take count as one example."
+            }
+        }
+    }
 }
 
 impl TeachResult {
@@ -111,14 +144,74 @@ impl TeachResult {
     }
 }
 
+/// An embedded take, ready to store. Holds no audio: the samples are gone once
+/// the embedding exists.
+#[derive(Debug, Clone)]
+struct RecordedTake {
+    class: EventType,
+    embedding: Vec<f32>,
+    peak_dbfs: Option<f32>,
+    peak_snr_db: Option<f32>,
+    model_version: String,
+}
+
+/// A take that nearly repeats one already saved, held in memory until the user
+/// decides. Nothing has been stored, so dropping it — dismissing the question,
+/// starting another take, or quitting — leaves the training as it was. That is
+/// the safe default: the earlier take already covers this sound.
+#[derive(Debug, Clone)]
+pub struct PendingTake {
+    take: RecordedTake,
+    duplicate_uuid: Vec<u8>,
+    /// When the earlier take was recorded, RFC3339.
+    pub duplicate_created_at: String,
+    /// Cosine similarity to that take.
+    pub similarity: f32,
+}
+
+impl PendingTake {
+    pub fn class(&self) -> EventType {
+        self.take.class
+    }
+
+    /// How every shell asks, above the keep/replace/discard buttons.
+    pub fn question(&self) -> String {
+        format!(
+            "This {} take is nearly identical to one you already saved (similarity {:.2}), so it \
+             would not count as another example. Keep both, replace the earlier take, or discard \
+             this one?",
+            self.class().as_str().replace('_', " "),
+            self.similarity
+        )
+    }
+}
+
+/// What to do with a [`PendingTake`]. Discarding needs no call: drop it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DuplicateChoice {
+    /// Store it beside the earlier take; together they count as one example.
+    KeepBoth,
+    /// Store it and delete the earlier take.
+    Replace,
+}
+
+/// What became of a recorded take.
+#[derive(Debug, Clone)]
+pub enum TakeOutcome {
+    Saved(TeachResult),
+    /// Not stored; answer with [`resolve_duplicate`].
+    NearDuplicate(PendingTake),
+}
+
 /// Enroll one recorded take: pick its loudest analysis window, embed it, score
-/// it against the existing prototypes, and store it. Does not reload the live
-/// detector's prototypes — that needs `&mut StreamingPipeline` and is the
-/// caller's job once the store write lands.
+/// it against the existing prototypes, and store it — unless it nearly repeats
+/// an earlier guided take of the class, which is the user's call to make. Does
+/// not reload the live detector's prototypes — that needs
+/// `&mut StreamingPipeline` and is the caller's job once the store write lands.
 ///
 /// `room_floor_dbfs` must be the adaptive floor from *before* the take: a sound
 /// held for the whole three seconds can itself be adopted as the room, which
-/// would make a loud take look quiet. Loudness is recorded for diagnostics only
+/// would make a loud take look quiet. Loudness helps tell near-duplicates apart
 /// and does not influence scoring.
 pub fn enroll_take<E: Embedder>(
     store: &Store,
@@ -126,38 +219,118 @@ pub fn enroll_take<E: Embedder>(
     class: EventType,
     samples: &[f32],
     room_floor_dbfs: Option<f32>,
-) -> Result<TeachResult> {
+) -> Result<TakeOutcome> {
     // Embed and measure the same window: the loudest hop of the whole take can
     // fall outside the patch that was selected.
     let no_window = || Error::Config("no complete analysis window captured".to_string());
     let window = loudest_window(samples).ok_or_else(no_window)?;
     let patch = loudest_patch(window).ok_or_else(no_window)?;
-    let embedding = pipeline.embed_patch(&patch, true)?;
-    let (similarity, separation) = score_embedding(store, class, &embedding)?;
+    let peak = peak_dbfs(window);
+    let take = RecordedTake {
+        class,
+        embedding: pipeline.embed_patch(&patch, true)?,
+        peak_dbfs: peak,
+        peak_snr_db: peak_snr_db(peak, room_floor_dbfs),
+        model_version: pipeline.model_version(),
+    };
 
+    match store.near_duplicate_take(class, &take.embedding, take.peak_snr_db)? {
+        Some((earlier, similarity)) => Ok(TakeOutcome::NearDuplicate(PendingTake {
+            take,
+            duplicate_uuid: earlier.uuid,
+            duplicate_created_at: earlier.created_at,
+            similarity,
+        })),
+        None => save_take(store, &take, None).map(TakeOutcome::Saved),
+    }
+}
+
+/// Store a near-duplicate take the way the user chose. The earlier take may be
+/// gone by now — removed here or replaced by another take — in which case this
+/// one is simply added. As with [`enroll_take`], reloading the live detector is
+/// the caller's job.
+pub fn resolve_duplicate(
+    store: &Store,
+    pending: &PendingTake,
+    choice: DuplicateChoice,
+) -> Result<TeachResult> {
+    save_take(
+        store,
+        &pending.take,
+        Some((&pending.duplicate_uuid, choice)),
+    )
+}
+
+/// Store a take. One saved take removes at most one other, and only here, when
+/// the user records: a pull from the PHR never trims a class, so two devices
+/// holding different sets cannot take turns deleting and re-adding rows. A class
+/// already over the limit stops growing instead of losing takes in bulk.
+fn save_take(
+    store: &Store,
+    take: &RecordedTake,
+    duplicate: Option<(&[u8], DuplicateChoice)>,
+) -> Result<TeachResult> {
+    let class = take.class;
+    let guided = store.guided_takes(class)?;
+    let duplicate = duplicate.and_then(|(uuid, choice)| {
+        let earlier = guided.iter().find(|stored| stored.uuid == uuid)?;
+        Some((earlier, choice))
+    });
+    let policy = store.take_policy()?;
+    let (removed, note) = match duplicate {
+        Some((earlier, DuplicateChoice::Replace)) => {
+            (Some(earlier), Some(TakeNote::ReplacedDuplicate))
+        }
+        _ if guided.len() >= policy.max_takes_per_class => {
+            let takes: Vec<Take<'_>> = guided.iter().map(StoredEnrollment::as_take).collect();
+            let incoming = Take {
+                uuid: &[],
+                embedding: &take.embedding,
+                peak_snr_db: take.peak_snr_db,
+            };
+            let index = most_redundant(&takes, incoming, &policy);
+            (
+                index.map(|index| &guided[index]),
+                Some(TakeNote::ReplacedMostRedundant),
+            )
+        }
+        Some((_, DuplicateChoice::KeepBoth)) => (None, Some(TakeNote::KeptDuplicate)),
+        None => (None, None),
+    };
+
+    let (similarity, separation) = match (duplicate, removed) {
+        // Scoring against the very take being replaced would flatter this one.
+        // It stands in for that take, so it inherits its scores.
+        (Some((earlier, DuplicateChoice::Replace)), _) => (
+            earlier.similarity.unwrap_or(-1.0),
+            earlier.separation.unwrap_or(0.0),
+        ),
+        _ => score_embedding(store, class, &take.embedding)?,
+    };
     // The very first take of a class has nothing to score against; leave the
     // quality columns null rather than recording a meaningless -1/0 pair that
     // would otherwise look like a real (and terrible) score.
     let quality = similarity >= 0.0;
-    let peak = peak_dbfs(window);
-    let snr = peak_snr_db(peak, room_floor_dbfs);
     let device_id = crate::settings::ensure_device_id(store);
-    let model_version = pipeline.model_version();
-    store.add_enrollment_full(EnrollmentInsert {
+    let insert = EnrollmentInsert {
         class,
-        embedding: &embedding,
+        embedding: &take.embedding,
         is_negative: false,
         similarity: quality.then_some(similarity),
         separation: quality.then_some(separation),
-        peak_dbfs: peak,
-        peak_snr_db: snr,
+        peak_dbfs: take.peak_dbfs,
+        peak_snr_db: take.peak_snr_db,
         capture_device_id: Some(&device_id),
-        model_version: Some(&model_version),
+        model_version: Some(&take.model_version),
         source_event_uuid: None,
         // Irrelevant for a positive take; scoping only governs how far a
         // negative's veto reaches.
         negative_scoped: false,
-    })?;
+    };
+    match removed {
+        Some(stored) => store.replace_enrollment(stored.id, insert)?,
+        None => store.add_enrollment_full(insert)?,
+    };
 
     let examples = store
         .classifier_enrollment_counts()?
@@ -171,9 +344,10 @@ pub fn enroll_take<E: Embedder>(
         examples,
         similarity,
         separation,
-        peak_dbfs: peak,
-        peak_snr_db: snr,
-        status: class_status_with_count(examples, &takes),
+        peak_dbfs: take.peak_dbfs,
+        peak_snr_db: take.peak_snr_db,
+        status: class_status(examples, &takes),
+        note,
     })
 }
 
@@ -257,24 +431,25 @@ fn take_is_good(take: &EnrollmentSummary) -> Option<bool> {
     Some(similarity >= GOOD_SIMILARITY && separation >= GOOD_SEPARATION)
 }
 
-/// Status for one class from its positive takes. Shared by the per-class badge,
-/// `training_snapshot` and `TeachResult` so they cannot disagree.
+/// Status for one class from the examples that count toward activation and its
+/// positive takes. Shared by the per-class badge, `training_snapshot` and
+/// `TeachResult` so they cannot disagree.
 ///
-/// A class with enough takes is ready once most of its scored takes are good.
+/// `examples` must come from [`Store::classifier_enrollment_counts`], which the
+/// matcher activates on, so a class never reads active while it cannot fire.
+/// Counting `guided_takes` instead would count near-duplicates each.
+///
+/// A class with enough examples is ready once most of its scored takes are good.
 /// The matcher uses every take, so the badge must reflect all of them: one good
 /// take does not redeem a poor set, and one poor take does not undo a good one.
 /// This is display policy only; it has no effect on what the matcher fires on.
-pub fn class_status(takes: &[EnrollmentSummary]) -> ClassStatus {
-    class_status_with_count(takes.len(), takes)
-}
-
-fn class_status_with_count(count: usize, guided_takes: &[EnrollmentSummary]) -> ClassStatus {
-    if count == 0 {
+fn class_status(examples: usize, guided_takes: &[EnrollmentSummary]) -> ClassStatus {
+    if examples == 0 {
         return ClassStatus::Untrained;
     }
-    if count < MIN_TAKES {
+    if examples < MIN_TAKES {
         return ClassStatus::Inactive {
-            needed: MIN_TAKES - count,
+            needed: MIN_TAKES - examples,
         };
     }
     let scored: Vec<bool> = guided_takes.iter().filter_map(take_is_good).collect();
@@ -301,7 +476,7 @@ pub fn training_snapshot(store: &Store) -> Result<(Vec<ClassTraining>, usize)> {
     let mut classes = Vec::with_capacity(EventType::ALL.len());
     for class in EventType::ALL {
         let takes = positive_takes(&enrollments, class);
-        let status = class_status_with_count(
+        let status = class_status(
             positive_counts.get(&class).copied().unwrap_or(0) as usize,
             &takes,
         );
@@ -316,6 +491,30 @@ pub fn training_snapshot(store: &Store) -> Result<(Vec<ClassTraining>, usize)> {
         .filter(|enrollment| enrollment.is_negative)
         .count();
     Ok((classes, negative_count))
+}
+
+/// Class statuses for a shell that repaints continuously: working out which
+/// takes are near-duplicates reads every embedding, so it is redone only when
+/// the database has changed.
+#[derive(Default)]
+pub struct StatusCache {
+    stamp: Option<(i64, i64)>,
+    statuses: HashMap<EventType, ClassStatus>,
+}
+
+impl StatusCache {
+    /// The same statuses [`training_snapshot`] reports.
+    pub fn get(&mut self, store: &Store) -> Result<&HashMap<EventType, ClassStatus>> {
+        // Taken before the read: a write landing in between leaves an old stamp,
+        // which costs one more refresh rather than a stale badge.
+        let stamp = store.change_stamp()?;
+        if self.stamp != Some(stamp) {
+            let (classes, _) = training_snapshot(store)?;
+            self.statuses = classes.iter().map(|c| (c.class, c.status)).collect();
+            self.stamp = Some(stamp);
+        }
+        Ok(&self.statuses)
+    }
 }
 
 /// What to remove from stored training.
@@ -349,8 +548,11 @@ pub fn delete(store: &Store, what: Deletion) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sinus_core::classify::embed::BandHeuristicEmbedder;
+    use sinus_core::classify::embed::{BandHeuristicEmbedder, MockEmbedder, WindowFeatures};
+    use sinus_core::classify::proto::MIN_POSITIVE_EXAMPLES;
+    use sinus_core::classify::takes::{TEACH_DUPLICATE_SIMILARITY, TEACH_MAX_TAKES_PER_CLASS};
     use sinus_core::pipeline::PipelineConfig;
+    use sinus_core::store::RemoteEnrollment;
     use sinus_core::synth;
 
     fn pipeline() -> StreamingPipeline<BandHeuristicEmbedder> {
@@ -360,7 +562,75 @@ mod tests {
     /// A clean tone loud enough for `loudest_patch` to select, long enough to
     /// cover one full analysis patch.
     fn take_signal() -> Vec<f32> {
-        synth::sine(TEACH_TAKE_SAMPLES, SAMPLE_RATE, 300.0, 0.6)
+        tone(300.0)
+    }
+
+    /// Tones this far apart embed well below the near-duplicate threshold.
+    fn tone(hz: f32) -> Vec<f32> {
+        synth::sine(TEACH_TAKE_SAMPLES, SAMPLE_RATE, hz, 0.6)
+    }
+
+    /// Enroll a take that is expected to be stored without asking.
+    fn save(store: &Store, class: EventType, samples: &[f32], floor: Option<f32>) -> TeachResult {
+        saved(enroll_take(store, &pipeline(), class, samples, floor).unwrap())
+    }
+
+    fn saved(outcome: TakeOutcome) -> TeachResult {
+        match outcome {
+            TakeOutcome::Saved(result) => result,
+            TakeOutcome::NearDuplicate(pending) => panic!("asked instead: {}", pending.question()),
+        }
+    }
+
+    fn duplicate(outcome: TakeOutcome) -> PendingTake {
+        match outcome {
+            TakeOutcome::Saved(result) => panic!("saved without asking: {result:?}"),
+            TakeOutcome::NearDuplicate(pending) => pending,
+        }
+    }
+
+    /// A Hawk take whose embedding points `degrees` from a reference direction
+    /// and whose peak sits `snr` dB over the room, so a test can place it either
+    /// side of a threshold. cos 11.4° is a near-duplicate, cos 11.6° is not.
+    fn take_at(store: &Store, degrees: f32, snr: Option<f32>) -> TakeOutcome {
+        let embedder = MockEmbedder {
+            features: WindowFeatures {
+                audioset_scores: None,
+                embedding: vec![degrees.to_radians().cos(), degrees.to_radians().sin()],
+                energy_peak: true,
+            },
+            version: "mock@0".to_string(),
+        };
+        let pipeline = StreamingPipeline::new(PipelineConfig::default(), embedder);
+        let samples = take_signal();
+        let floor = snr.map(|snr| peak_dbfs(&samples).unwrap() - snr);
+        enroll_take(store, &pipeline, EventType::Hawk, &samples, floor).unwrap()
+    }
+
+    fn badge(store: &Store) -> ClassStatus {
+        let (classes, _) = training_snapshot(store).unwrap();
+        let hawk = classes.iter().find(|c| c.class == EventType::Hawk).unwrap();
+        // What a repainting shell shows is the same thing.
+        assert_eq!(
+            StatusCache::default().get(store).unwrap()[&EventType::Hawk],
+            hawk.status
+        );
+        hawk.status
+    }
+
+    /// Whether the live matcher can fire Hawk at all.
+    fn detects_hawk(store: &Store) -> bool {
+        let example = &store.guided_takes(EventType::Hawk).unwrap()[0];
+        crate::monitor::prototypes_from_store(store)
+            .unwrap()
+            .unwrap()
+            .best_match(&example.enrollment.embedding)
+            .is_some()
+    }
+
+    fn uuids(store: &Store) -> Vec<Vec<u8>> {
+        let takes = store.guided_takes(EventType::Hawk).unwrap();
+        takes.into_iter().map(|take| take.uuid).collect()
     }
 
     #[test]
@@ -379,9 +649,8 @@ mod tests {
     #[test]
     fn first_take_has_no_baseline_to_score_against() {
         let store = Store::open_in_memory().unwrap();
-        let pipeline = pipeline();
 
-        let result = enroll_take(&store, &pipeline, EventType::Hawk, &take_signal(), None).unwrap();
+        let result = save(&store, EventType::Hawk, &take_signal(), None);
         assert_eq!(result.examples, 1);
         assert!(result.similarity < 0.0);
 
@@ -394,10 +663,9 @@ mod tests {
     #[test]
     fn second_take_scores_against_the_first() {
         let store = Store::open_in_memory().unwrap();
-        let pipeline = pipeline();
 
-        enroll_take(&store, &pipeline, EventType::Hawk, &take_signal(), None).unwrap();
-        let result = enroll_take(&store, &pipeline, EventType::Hawk, &take_signal(), None).unwrap();
+        save(&store, EventType::Hawk, &take_signal(), None);
+        let result = save(&store, EventType::Hawk, &tone(200.0), None);
 
         assert_eq!(result.examples, 2);
         assert!(result.similarity >= 0.0);
@@ -411,29 +679,18 @@ mod tests {
     #[test]
     fn class_status_transitions_as_takes_accumulate() {
         let store = Store::open_in_memory().unwrap();
-        let pipeline = pipeline();
+        assert_eq!(badge(&store), ClassStatus::Untrained);
 
-        let status_of = |store: &Store| {
-            let (classes, _) = training_snapshot(store).unwrap();
-            classes
-                .into_iter()
-                .find(|c| c.class == EventType::Hawk)
-                .unwrap()
-                .status
-        };
+        save(&store, EventType::Hawk, &take_signal(), None);
+        assert_eq!(badge(&store), ClassStatus::Inactive { needed: 2 });
 
-        assert_eq!(status_of(&store), ClassStatus::Untrained);
+        save(&store, EventType::Hawk, &tone(200.0), None);
+        assert_eq!(badge(&store), ClassStatus::Inactive { needed: 1 });
 
-        enroll_take(&store, &pipeline, EventType::Hawk, &take_signal(), None).unwrap();
-        assert_eq!(status_of(&store), ClassStatus::Inactive { needed: 2 });
-
-        enroll_take(&store, &pipeline, EventType::Hawk, &take_signal(), None).unwrap();
-        assert_eq!(status_of(&store), ClassStatus::Inactive { needed: 1 });
-
-        enroll_take(&store, &pipeline, EventType::Hawk, &take_signal(), None).unwrap();
-        // Three identical takes score a near-perfect repeat similarity against
-        // each other with no competing class enrolled, so the class reads ready.
-        assert_eq!(status_of(&store), ClassStatus::Ready);
+        save(&store, EventType::Hawk, &tone(600.0), None);
+        // Each take repeats an earlier one closely enough, with no competing
+        // class enrolled, so the class reads ready.
+        assert_eq!(badge(&store), ClassStatus::Ready);
     }
 
     #[test]
@@ -452,7 +709,8 @@ mod tests {
                     )
                     .unwrap();
             }
-            class_status(&store.enrollment_summaries().unwrap())
+            let takes = store.enrollment_summaries().unwrap();
+            class_status(takes.len(), &takes)
         };
         let good = Some((GOOD_SIMILARITY, GOOD_SEPARATION));
         let unlike = Some((0.2, 0.5));
@@ -478,25 +736,21 @@ mod tests {
     #[test]
     fn take_result_agrees_with_the_class_badge() {
         let store = Store::open_in_memory().unwrap();
-        let pipeline = pipeline();
-        let badge = |store: &Store| {
-            let (classes, _) = training_snapshot(store).unwrap();
-            classes
-                .iter()
-                .find(|c| c.class == EventType::Hawk)
-                .unwrap()
-                .status
-        };
         // Two poor takes on record, then clean ones until the majority is good.
-        for _ in 0..2 {
+        for embedding in [[-1.0, 0.0], [0.0, -1.0]] {
             store
-                .add_enrollment_with_quality(EventType::Hawk, &[1.0], false, Some(0.1), Some(0.0))
+                .add_enrollment_with_quality(
+                    EventType::Hawk,
+                    &embedding,
+                    false,
+                    Some(0.1),
+                    Some(0.0),
+                )
                 .unwrap();
         }
         let mut verdicts = Vec::new();
-        for _ in 0..5 {
-            let result =
-                enroll_take(&store, &pipeline, EventType::Hawk, &take_signal(), None).unwrap();
+        for degrees in [45.0, 65.0, 85.0, 25.0, 5.0] {
+            let result = saved(take_at(&store, degrees, None));
             assert_eq!(result.status, badge(&store));
             verdicts.push(result.is_good());
         }
@@ -507,18 +761,11 @@ mod tests {
     #[test]
     fn deleting_a_class_leaves_others_untouched() {
         let store = Store::open_in_memory().unwrap();
-        let pipeline = pipeline();
 
-        enroll_take(&store, &pipeline, EventType::Hawk, &take_signal(), None).unwrap();
-        enroll_take(&store, &pipeline, EventType::Hawk, &take_signal(), None).unwrap();
-        enroll_take(
-            &store,
-            &pipeline,
-            EventType::SnortSuck,
-            &take_signal(),
-            None,
-        )
-        .unwrap();
+        save(&store, EventType::Hawk, &take_signal(), None);
+        save(&store, EventType::Hawk, &tone(600.0), None);
+        // Another class may sound the same without being a near-duplicate.
+        save(&store, EventType::SnortSuck, &take_signal(), None);
 
         let removed = delete(&store, Deletion::Class(EventType::Hawk)).unwrap();
         assert_eq!(removed, 2);
@@ -541,8 +788,7 @@ mod tests {
         let tone = synth::sine(16_000 * 3 / 2, SAMPLE_RATE, 300.0, 0.5);
         samples[24_000..].copy_from_slice(&tone);
 
-        let result =
-            enroll_take(&store, &pipeline, EventType::Hawk, &samples, Some(-50.0)).unwrap();
+        let result = save(&store, EventType::Hawk, &samples, Some(-50.0));
         let peak = result.peak_dbfs.unwrap();
         assert!((peak - -9.03).abs() < 0.1, "0.5 sine RMS, got {peak}");
         assert!(peak_dbfs(&samples).unwrap() > peak + 5.0);
@@ -566,9 +812,12 @@ mod tests {
     fn a_take_without_a_floor_scores_identically() {
         let run = |floor| {
             let store = Store::open_in_memory().unwrap();
-            let results = [EventType::Hawk, EventType::Cough, EventType::Hawk].map(|class| {
-                enroll_take(&store, &pipeline(), class, &take_signal(), floor).unwrap()
-            });
+            let results = [
+                (EventType::Hawk, 300.0),
+                (EventType::Cough, 300.0),
+                (EventType::Hawk, 600.0),
+            ]
+            .map(|(class, hz)| save(&store, class, &tone(hz), floor));
             let scores = results.map(|r| (r.similarity.to_bits(), r.separation.to_bits()));
             let snrs = results.map(|r| r.peak_snr_db.is_some());
             (scores, snrs, store.classifier_enrollments().unwrap())
@@ -581,5 +830,354 @@ mod tests {
             format!("{with_examples:?}"),
             format!("{without_examples:?}")
         );
+    }
+
+    /// With no near-duplicate and no full class, everything must be exactly what
+    /// it was before either existed: scores, rows, counts and matching.
+    #[test]
+    fn distinct_takes_behave_exactly_as_without_the_checks() {
+        let store = Store::open_in_memory().unwrap();
+        // The store as the previous release left it: score, then insert.
+        let before = Store::open_in_memory().unwrap();
+        let pipeline = pipeline();
+        let previous = |store: &Store| {
+            PrototypeMatcher::from_enrollments(
+                &store.classifier_enrollments().unwrap(),
+                PROTOTYPE_SIM_THRESHOLD,
+                PROTOTYPE_NEGATIVE_MARGIN,
+            )
+        };
+        for target in [&store, &before] {
+            target
+                .add_enrollment(EventType::Cough, &[1.0; 1024], true)
+                .unwrap();
+        }
+
+        for (class, hz) in [
+            (EventType::Hawk, 300.0),
+            (EventType::Hawk, 600.0),
+            (EventType::SnortSuck, 300.0),
+            (EventType::Hawk, 1000.0),
+            (EventType::SnortSuck, 2000.0),
+            (EventType::Hawk, 4000.0),
+            (EventType::SnortSuck, 4000.0),
+        ] {
+            let samples = tone(hz);
+            let result = save(&store, class, &samples, Some(-50.0));
+
+            let embedding = pipeline
+                .embed_patch(&loudest_patch(&samples).unwrap(), true)
+                .unwrap();
+            let (similarity, separation) = score_embedding(&before, class, &embedding).unwrap();
+            let scored = similarity >= 0.0;
+            before
+                .add_enrollment_with_quality(
+                    class,
+                    &embedding,
+                    false,
+                    scored.then_some(similarity),
+                    scored.then_some(separation),
+                )
+                .unwrap();
+            let raw = before.enrollment_counts().unwrap()[&class] as usize;
+
+            assert_eq!(result.note, None);
+            assert_eq!(result.examples, raw);
+            assert_eq!(result.similarity.to_bits(), similarity.to_bits());
+            assert_eq!(result.separation.to_bits(), separation.to_bits());
+
+            let rows = |store: &Store| {
+                let rows = store.enrollments().unwrap().into_iter();
+                rows.map(|r| format!("{:?} {:?} {:?}", r.enrollment, r.similarity, r.separation))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(rows(&store), rows(&before));
+            let matcher = crate::monitor::prototypes_from_store(&store)
+                .unwrap()
+                .unwrap();
+            assert_eq!(format!("{matcher:?}"), format!("{:?}", previous(&before)));
+        }
+        assert!(store.pending_enrollment_deletions(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_near_duplicate_is_asked_about_and_not_stored() {
+        let store = Store::open_in_memory().unwrap();
+        saved(take_at(&store, 0.0, Some(20.0)));
+        // Either side of the similarity threshold, then of the SNR one.
+        saved(take_at(&store, 11.6, Some(20.0)));
+        saved(take_at(&store, -11.4, Some(23.5)));
+        let before = uuids(&store);
+        let status = badge(&store);
+
+        let pending = duplicate(take_at(&store, -10.0, Some(22.0)));
+        assert_eq!(pending.class(), EventType::Hawk);
+        assert!((pending.similarity - 1.4f32.to_radians().cos()).abs() < 1e-5);
+        assert_eq!(
+            pending.duplicate_created_at,
+            store.guided_takes(EventType::Hawk).unwrap()[2].created_at
+        );
+        assert!(pending.question().contains("hawk"));
+        // Unknown loudness on either side leaves similarity to decide.
+        duplicate(take_at(&store, -11.4, None));
+
+        // Dropping the pending takes is all that discarding, dismissing and
+        // quitting do.
+        drop(pending);
+        assert_eq!(uuids(&store), before);
+        assert_eq!(badge(&store), status);
+        assert!(store.pending_enrollment_deletions(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn keeping_both_stores_the_take_without_advancing_activation() {
+        let store = Store::open_in_memory().unwrap();
+        saved(take_at(&store, 0.0, None));
+        for kept in 1..=4 {
+            let pending = duplicate(take_at(&store, kept as f32, None));
+            let result = resolve_duplicate(&store, &pending, DuplicateChoice::KeepBoth).unwrap();
+            assert_eq!(result.note, Some(TakeNote::KeptDuplicate));
+            assert_eq!(result.examples, 1);
+            assert_eq!(result.status, ClassStatus::Inactive { needed: 2 });
+            assert_eq!(badge(&store), result.status);
+            assert_eq!(uuids(&store).len(), 1 + kept);
+            assert!(!detects_hawk(&store));
+        }
+        saved(take_at(&store, 40.0, None));
+        assert!(!detects_hawk(&store));
+        assert_eq!(saved(take_at(&store, 80.0, None)).examples, 3);
+        assert_eq!(badge(&store), ClassStatus::Ready);
+        assert!(detects_hawk(&store));
+    }
+
+    #[test]
+    fn replacing_swaps_the_earlier_take_through_the_delete_path() {
+        let store = Store::open_in_memory().unwrap();
+        saved(take_at(&store, 0.0, Some(20.0)));
+        saved(take_at(&store, 40.0, Some(20.0)));
+        let before = store.guided_takes(EventType::Hawk).unwrap();
+        let synced = before[1].uuid.clone();
+        store
+            .mark_enrollments_synced(std::slice::from_ref(&synced))
+            .unwrap();
+
+        let pending = duplicate(take_at(&store, 43.0, Some(21.0)));
+        let result = resolve_duplicate(&store, &pending, DuplicateChoice::Replace).unwrap();
+        assert_eq!(result.note, Some(TakeNote::ReplacedDuplicate));
+        assert_eq!(result.examples, 2);
+
+        let after = store.guided_takes(EventType::Hawk).unwrap();
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0].uuid, before[0].uuid);
+        assert!((after[1].peak_snr_db.unwrap() - 21.0).abs() < 1e-3);
+        // It stands in for the take it replaced instead of scoring against it.
+        assert_eq!(after[1].similarity, before[1].similarity);
+        assert!(after[1].similarity.unwrap() < 0.8);
+        // The PHR had the old take, so its removal still has to get there.
+        assert_eq!(store.pending_enrollment_deletions(10).unwrap(), [synced]);
+        assert_eq!(store.pending_enrollments(10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn replacing_a_take_that_is_already_gone_just_adds() {
+        let store = Store::open_in_memory().unwrap();
+        saved(take_at(&store, 0.0, None));
+        for choice in [DuplicateChoice::Replace, DuplicateChoice::KeepBoth] {
+            let pending = duplicate(take_at(&store, 1.0, None));
+            delete(&store, Deletion::Class(EventType::Hawk)).unwrap();
+            let result = resolve_duplicate(&store, &pending, choice).unwrap();
+            assert_eq!(result.note, None);
+            assert!(result.similarity < 0.0);
+            assert_eq!(uuids(&store).len(), 1);
+        }
+    }
+
+    /// Takes stored before near-duplicates were handled count by the same rule,
+    /// in the matcher and the badge alike.
+    #[test]
+    fn already_stored_near_duplicates_count_once() {
+        let store = Store::open_in_memory().unwrap();
+        let add = |x: f32, y: f32| {
+            store
+                .add_enrollment(EventType::Hawk, &[x, y], false)
+                .unwrap()
+        };
+        for _ in 0..5 {
+            add(1.0, 0.0);
+        }
+        assert_eq!(badge(&store), ClassStatus::Inactive { needed: 2 });
+        assert!(!detects_hawk(&store));
+        add(0.7, 0.7);
+        add(0.0, 1.0);
+        assert_eq!(badge(&store), ClassStatus::Active);
+        assert!(detects_hawk(&store));
+        assert_eq!(uuids(&store).len(), 7, "counting deletes nothing");
+    }
+
+    #[test]
+    fn thresholds_come_from_settings() {
+        let store = Store::open_in_memory().unwrap();
+        saved(take_at(&store, 0.0, None));
+        store
+            .setting_set(TEACH_DUPLICATE_SIMILARITY, "0.9")
+            .unwrap();
+        duplicate(take_at(&store, 25.0, None));
+        saved(take_at(&store, 27.0, None));
+        assert_eq!(badge(&store), ClassStatus::Inactive { needed: 1 });
+
+        // Off: identical takes are stored, and each counts.
+        store.setting_set(TEACH_DUPLICATE_SIMILARITY, "1").unwrap();
+        saved(take_at(&store, 0.0, None));
+        assert_eq!(badge(&store), ClassStatus::Ready);
+        store
+            .setting_set(TEACH_DUPLICATE_SIMILARITY, "0.98")
+            .unwrap();
+        assert_eq!(badge(&store), ClassStatus::Inactive { needed: 1 });
+    }
+
+    /// Fill Hawk to a cap of four: 0, 40, 60 and 100 degrees.
+    fn full_store() -> Store {
+        let store = Store::open_in_memory().unwrap();
+        store.setting_set(TEACH_MAX_TAKES_PER_CLASS, "4").unwrap();
+        for degrees in [0.0, 40.0, 60.0, 100.0] {
+            assert_eq!(saved(take_at(&store, degrees, None)).note, None);
+        }
+        store
+    }
+
+    #[test]
+    fn a_full_class_trades_its_most_redundant_take() {
+        let store = full_store();
+        let before = uuids(&store);
+        store.mark_enrollments_synced(&before).unwrap();
+        let result = saved(take_at(&store, 150.0, None));
+        assert_eq!(result.note, Some(TakeNote::ReplacedMostRedundant));
+        assert_eq!(result.examples, 4);
+
+        // 40 and 60 are the closest pair, and one of the two went.
+        let after = uuids(&store);
+        assert_eq!(after.len(), 4);
+        let gone: Vec<_> = before.iter().filter(|b| !after.contains(b)).collect();
+        assert_eq!(gone.len(), 1);
+        assert!(before[1..3].contains(gone[0]));
+        assert_eq!(
+            store.pending_enrollment_deletions(10).unwrap(),
+            [gone[0].clone()]
+        );
+
+        // Replacing a near-duplicate needs no further room.
+        let pending = duplicate(take_at(&store, 1.0, None));
+        let result = resolve_duplicate(&store, &pending, DuplicateChoice::Replace).unwrap();
+        assert_eq!(result.note, Some(TakeNote::ReplacedDuplicate));
+        assert_eq!(uuids(&store).len(), 4);
+        // Keeping it does, and gives up its near-identical twin.
+        let pending = duplicate(take_at(&store, 2.0, None));
+        let result = resolve_duplicate(&store, &pending, DuplicateChoice::KeepBoth).unwrap();
+        assert_eq!(result.note, Some(TakeNote::ReplacedMostRedundant));
+        assert_eq!(result.examples, 4);
+        assert_eq!(uuids(&store).len(), 4);
+    }
+
+    /// Other classes and suppressions do not fill a class.
+    #[test]
+    fn only_guided_takes_of_the_class_fill_it() {
+        let store = full_store();
+        store
+            .add_enrollment(EventType::Hawk, &[0.0, -1.0], true)
+            .unwrap();
+        save(&store, EventType::Cough, &take_signal(), None);
+        store.setting_set(TEACH_MAX_TAKES_PER_CLASS, "5").unwrap();
+        assert_eq!(saved(take_at(&store, 150.0, None)).note, None);
+        assert_eq!(store.enrollments().unwrap().len(), 7);
+    }
+
+    /// Two devices at the cap exchange takes until nothing is left to send. Only
+    /// recording removes anything, one row at a time, so they settle.
+    #[test]
+    fn devices_at_the_cap_do_not_trade_deletions() {
+        let (a, b) = (full_store(), Store::open_in_memory().unwrap());
+        b.setting_set(TEACH_MAX_TAKES_PER_CLASS, "4").unwrap();
+        // The PHR's rows, by uuid.
+        let mut server = std::collections::BTreeMap::new();
+        // One flush in the sync engine's order. Returns how much it moved.
+        let mut flush = |store: &Store| {
+            let pushed = store.pending_enrollments(100).unwrap();
+            let gone = store.pending_enrollment_deletions(100).unwrap();
+            for row in &pushed {
+                let remote = RemoteEnrollment {
+                    uuid: row.uuid.clone(),
+                    class: row.enrollment.class,
+                    embedding: row.enrollment.embedding.clone(),
+                    is_negative: false,
+                    created_at: row.created_at.clone(),
+                    similarity: row.similarity,
+                    separation: row.separation,
+                    peak_dbfs: row.peak_dbfs,
+                    model_version: row.model_version.clone(),
+                    source_event_uuid: None,
+                    negative_scoped: false,
+                };
+                server.insert(row.uuid.clone(), remote);
+                store
+                    .mark_enrollments_synced(std::slice::from_ref(&row.uuid))
+                    .unwrap();
+            }
+            for uuid in &gone {
+                server.remove(uuid);
+            }
+            store.purge_enrollments(&gone).unwrap();
+            let pulled = server
+                .values()
+                .filter(|remote| store.upsert_remote_enrollment(remote).unwrap())
+                .count();
+            pushed.len() + gone.len() + pulled
+        };
+
+        flush(&a);
+        assert_eq!(flush(&b), 4, "b inherits a's takes");
+        // Both record while full, so each now holds a take the other lacks.
+        saved(take_at(&a, 150.0, None));
+        saved(take_at(&b, 200.0, None));
+        for store in [&a, &b, &a] {
+            flush(store);
+        }
+        let settled = (uuids(&a), uuids(&b));
+        for _ in 0..3 {
+            assert_eq!(flush(&a) + flush(&b), 0, "nothing left to trade");
+        }
+        assert_eq!((uuids(&a), uuids(&b)), settled);
+
+        // A pull put a over its cap. The next take still removes exactly one.
+        let held = uuids(&a).len();
+        assert!(held > 4);
+        saved(take_at(&a, 250.0, None));
+        assert_eq!(uuids(&a).len(), held);
+        assert_eq!(a.pending_enrollment_deletions(100).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_status_cache_follows_every_writer() {
+        let dir = std::env::temp_dir().join(format!("sinus-status-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.db");
+        let (ours, theirs) = (Store::open(&path).unwrap(), Store::open(&path).unwrap());
+        let mut cache = StatusCache::default();
+        let mut hawk = || cache.get(&ours).unwrap()[&EventType::Hawk];
+
+        assert_eq!(hawk(), ClassStatus::Untrained);
+        theirs
+            .add_enrollment(EventType::Hawk, &[1.0, 0.0], false)
+            .unwrap();
+        assert_eq!(hawk(), ClassStatus::Inactive { needed: 2 });
+        ours.add_enrollment(EventType::Hawk, &[0.0, 1.0], false)
+            .unwrap();
+        assert_eq!(hawk(), ClassStatus::Inactive { needed: 1 });
+        drop((ours, theirs));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ui_and_matcher_agree_on_the_activation_threshold() {
+        assert_eq!(MIN_TAKES, MIN_POSITIVE_EXAMPLES);
     }
 }
