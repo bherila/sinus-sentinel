@@ -661,9 +661,7 @@ impl<E: Embedder> Pipeline<E> {
                     None => Default::default(),
                 };
                 let native = match self.head {
-                    Some(head) => head.rescore(&native, &features.embedding, |class| {
-                        self.decision.config.is_enabled(class)
-                    }),
+                    Some(head) => head.rescore(&native, &features.embedding),
                     None => native,
                 };
                 // Personalized examples are deliberately ignored when YAMNet says

@@ -93,7 +93,7 @@ impl DecisionConfig {
         base * factor
     }
 
-    pub(crate) fn is_enabled(&self, et: EventType) -> bool {
+    fn is_enabled(&self, et: EventType) -> bool {
         self.enabled.get(&et).copied().unwrap_or(true)
     }
 }
