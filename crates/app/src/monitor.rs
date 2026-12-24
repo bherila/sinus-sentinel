@@ -13,7 +13,7 @@ use sinus_core::classify::proto::PrototypeMatcher;
 use sinus_core::error::{Error, Result};
 use sinus_core::gate::GateDiagnostics;
 use sinus_core::pipeline::{EventContext, PipelineConfig, StreamingPipeline};
-use sinus_core::store::Store;
+use sinus_core::store::{EventEmbeddingInsert, Store};
 use sinus_core::types::{Event, EventType, Source};
 
 use crate::teach::{self, TeachResult};
@@ -50,6 +50,8 @@ pub struct MonitoringEngine<E: Embedder> {
     device_id: String,
     context: Option<EventContext>,
     suppress_persistence: bool,
+    /// Room floor when the Teach take in progress began.
+    take_floor_dbfs: Option<f32>,
 }
 
 impl<E: Embedder> MonitoringEngine<E> {
@@ -79,6 +81,7 @@ impl<E: Embedder> MonitoringEngine<E> {
             device_id,
             context: None,
             suppress_persistence: false,
+            take_floor_dbfs: None,
         })
     }
 
@@ -113,7 +116,7 @@ impl<E: Embedder> MonitoringEngine<E> {
         let result = self.stop_session_inner();
         // Cleared unconditionally, even on the error path above: a crash or a
         // forgotten un-suppress must not leave the *next* session permanently mute.
-        self.suppress_persistence = false;
+        self.cancel_take();
         result
     }
 
@@ -176,6 +179,19 @@ impl<E: Embedder> MonitoringEngine<E> {
         self.suppress_persistence
     }
 
+    /// Start a Teach take: suppress persistence and remember the room floor now,
+    /// before the take's own sound can move it.
+    pub fn begin_take(&mut self) {
+        self.suppress_persistence = true;
+        self.take_floor_dbfs = self.pipeline.gate_diagnostics().room_floor_dbfs();
+    }
+
+    /// Resume persisting and forget the take in progress, if any.
+    pub fn cancel_take(&mut self) {
+        self.suppress_persistence = false;
+        self.take_floor_dbfs = None;
+    }
+
     /// Re-read the settings a PHR pull can change under us (today: sensitivity).
     pub fn reload_settings(&mut self) -> Result<()> {
         self.pipeline
@@ -188,15 +204,21 @@ impl<E: Embedder> MonitoringEngine<E> {
     /// Always clears `suppress_persistence` — a take that fails must not leave the
     /// detector permanently mute.
     pub fn enroll_take(&mut self, class: EventType, samples: &[f32]) -> Result<TeachResult> {
-        let result =
-            teach::enroll_take(&self.store, &self.pipeline, class, samples).and_then(|result| {
-                self.pipeline
-                    .set_prototypes(prototypes_from_store(&self.store)?);
-                Ok(result)
-            });
+        let result = teach::enroll_take(
+            &self.store,
+            &self.pipeline,
+            class,
+            samples,
+            self.take_floor_dbfs,
+        )
+        .and_then(|result| {
+            self.pipeline
+                .set_prototypes(prototypes_from_store(&self.store)?);
+            Ok(result)
+        });
         // Cleared on both branches: a take that fails must not leave the detector
         // permanently mute (see `set_suppress_persistence` doc comment).
-        self.suppress_persistence = false;
+        self.cancel_take();
         result
     }
 
@@ -216,7 +238,9 @@ impl<E: Embedder> MonitoringEngine<E> {
             let event = self.pipeline.to_event(&detected, context);
             self.store.insert_event(&event)?;
             self.store
-                .put_event_embedding(&event.uuid, &detected.embedding)?;
+                .put_event_embedding_full(EventEmbeddingInsert::from_detection(
+                    &event, &detected,
+                ))?;
             events.push(event);
         }
         Ok(events)
@@ -496,5 +520,66 @@ mod tests {
         assert_eq!(result.class, EventType::Cough);
         assert_eq!(result.examples, 1);
         assert!(!engine.suppress_persistence());
+    }
+
+    #[test]
+    fn persisted_events_retain_window_loudness_and_device() {
+        let mut engine = engine();
+        engine.start_session(Utc::now(), 0);
+        let mut signal = synth::white_noise(16_000, 0.003, 1);
+        signal.extend(synth::sine(32_000, 16_000, 300.0, 0.6));
+        signal.extend(synth::white_noise(16_000, 0.003, 2));
+        let mut events = engine.push_pcm_16k(&signal).unwrap();
+        events.extend(engine.stop_session().unwrap());
+
+        let retained = engine
+            .store()
+            .event_embedding(&events[0].uuid)
+            .unwrap()
+            .unwrap();
+        let loudness = retained.loudness.expect("levels retained");
+        assert!(loudness.peak_dbfs > loudness.noise_floor_dbfs + 20.0);
+        assert_eq!(
+            retained.capture_device_id.as_ref(),
+            Some(&events[0].device_id)
+        );
+        assert_eq!(retained.model_version, Some(engine.model_version()));
+
+        crate::flag::confirm_event(engine.store(), &events[0].uuid).unwrap();
+        let feedback = engine
+            .store()
+            .event_feedback(&events[0].uuid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(feedback.peak_dbfs, Some(loudness.peak_dbfs));
+        assert_eq!(feedback.mean_dbfs, Some(loudness.mean_dbfs));
+        assert_eq!(feedback.noise_floor_dbfs, Some(loudness.noise_floor_dbfs));
+    }
+
+    /// A sound held for the whole take gets adopted as the room by the time the
+    /// take ends; the recorded SNR must still use the floor from before it.
+    #[test]
+    fn take_snr_uses_the_floor_from_before_the_take() {
+        let mut engine = engine();
+        engine.start_session(Utc::now(), 0);
+        engine
+            .push_pcm_16k(&synth::white_noise(16_000 * 5, 0.003, 3))
+            .unwrap();
+        let before = engine.gate_diagnostics().room_floor_dbfs().unwrap();
+        engine.begin_take();
+        let tone = synth::sine(teach::TEACH_TAKE_SAMPLES, 16_000, 300.0, 0.3);
+        engine
+            .push_pcm_16k(&synth::sine(16_000 * 8, 16_000, 300.0, 0.3))
+            .unwrap();
+        let after = engine.gate_diagnostics().room_floor_dbfs().unwrap();
+        assert!(after > before + 10.0, "the tone polluted the floor");
+
+        let result = engine.enroll_take(EventType::Hawk, &tone).unwrap();
+        assert_eq!(result.peak_snr_db, Some(result.peak_dbfs.unwrap() - before));
+        assert!(!engine.suppress_persistence());
+
+        // The remembered floor belongs to that take alone.
+        let unannounced = engine.enroll_take(EventType::Hawk, &tone).unwrap();
+        assert_eq!(unannounced.peak_snr_db, None);
     }
 }

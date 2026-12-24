@@ -8,10 +8,10 @@
 use sinus_core::classify::embed::Embedder;
 use sinus_core::classify::proto::PrototypeMatcher;
 use sinus_core::error::{Error, Result};
-use sinus_core::mel::loudest_patch;
+use sinus_core::mel::{loudest_patch, loudest_window};
 use sinus_core::pipeline::StreamingPipeline;
 use sinus_core::store::{EnrollmentInsert, Store, StoredEnrollment};
-use sinus_core::types::{EventType, SAMPLE_RATE};
+use sinus_core::types::{peak_snr_db, EventType, SAMPLE_RATE};
 
 use crate::monitor::{PROTOTYPE_NEGATIVE_MARGIN, PROTOTYPE_SIM_THRESHOLD};
 
@@ -35,12 +35,16 @@ pub struct TakeBuffer {
     class: EventType,
     samples: Vec<f32>,
     countdown_remaining: usize,
+    room_floor_dbfs: Option<f32>,
 }
 
 impl TakeBuffer {
-    pub fn new(class: EventType) -> Self {
+    /// `room_floor_dbfs` is the noise floor as the take begins — see
+    /// [`enroll_take`] for why it is not read afterwards.
+    pub fn new(class: EventType, room_floor_dbfs: Option<f32>) -> Self {
         TakeBuffer {
             class,
+            room_floor_dbfs,
             samples: Vec::with_capacity(TEACH_TAKE_SAMPLES),
             countdown_remaining: TEACH_COUNTDOWN_SAMPLES,
         }
@@ -75,6 +79,10 @@ impl TakeBuffer {
     pub fn samples(&self) -> &[f32] {
         &self.samples
     }
+
+    pub fn room_floor_dbfs(&self) -> Option<f32> {
+        self.room_floor_dbfs
+    }
 }
 
 /// The outcome of enrolling one take.
@@ -86,7 +94,10 @@ pub struct TeachResult {
     /// against a prototype that does not exist yet.
     pub similarity: f32,
     pub separation: f32,
+    /// Peak of the embedded window, dBFS.
     pub peak_dbfs: Option<f32>,
+    /// That peak over the room floor, dB. `None` when no floor was known.
+    pub peak_snr_db: Option<f32>,
 }
 
 impl TeachResult {
@@ -103,14 +114,23 @@ impl TeachResult {
 /// it against the existing prototypes, and store it. Does not reload the live
 /// detector's prototypes — that needs `&mut StreamingPipeline` and is the
 /// caller's job once the store write lands.
+///
+/// `room_floor_dbfs` must be the adaptive floor from *before* the take: a sound
+/// held for the whole three seconds can itself be adopted as the room, which
+/// would make a loud take look quiet. Loudness is recorded for diagnostics only
+/// and does not influence scoring.
 pub fn enroll_take<E: Embedder>(
     store: &Store,
     pipeline: &StreamingPipeline<E>,
     class: EventType,
     samples: &[f32],
+    room_floor_dbfs: Option<f32>,
 ) -> Result<TeachResult> {
-    let patch = loudest_patch(samples)
-        .ok_or_else(|| Error::Config("no complete analysis window captured".to_string()))?;
+    // Embed and measure the same window: the loudest hop of the whole take can
+    // fall outside the patch that was selected.
+    let no_window = || Error::Config("no complete analysis window captured".to_string());
+    let window = loudest_window(samples).ok_or_else(no_window)?;
+    let patch = loudest_patch(window).ok_or_else(no_window)?;
     let embedding = pipeline.embed_patch(&patch, true)?;
     let (similarity, separation) = score_embedding(store, class, &embedding)?;
 
@@ -118,7 +138,9 @@ pub fn enroll_take<E: Embedder>(
     // quality columns null rather than recording a meaningless -1/0 pair that
     // would otherwise look like a real (and terrible) score.
     let quality = similarity >= 0.0;
-    let peak = peak_dbfs(samples);
+    let peak = peak_dbfs(window);
+    let snr = peak_snr_db(peak, room_floor_dbfs);
+    let device_id = crate::settings::ensure_device_id(store);
     let model_version = pipeline.model_version();
     store.add_enrollment_full(EnrollmentInsert {
         class,
@@ -127,6 +149,8 @@ pub fn enroll_take<E: Embedder>(
         similarity: quality.then_some(similarity),
         separation: quality.then_some(separation),
         peak_dbfs: peak,
+        peak_snr_db: snr,
+        capture_device_id: Some(&device_id),
         model_version: Some(&model_version),
         source_event_uuid: None,
         // Irrelevant for a positive take; scoping only governs how far a
@@ -146,6 +170,7 @@ pub fn enroll_take<E: Embedder>(
         similarity,
         separation,
         peak_dbfs: peak,
+        peak_snr_db: snr,
     })
 }
 
@@ -325,7 +350,7 @@ mod tests {
 
     #[test]
     fn take_buffer_discards_countdown_and_keeps_exactly_one_take() {
-        let mut buf = TakeBuffer::new(EventType::Sniffle);
+        let mut buf = TakeBuffer::new(EventType::Sniffle, Some(-55.0));
         assert!(!buf.push(&vec![0.1; TEACH_COUNTDOWN_SAMPLES - 1]));
         assert!(buf.samples().is_empty());
         assert!(buf.push(&[0.2, 0.3]));
@@ -341,7 +366,7 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let pipeline = pipeline();
 
-        let result = enroll_take(&store, &pipeline, EventType::Hawk, &take_signal()).unwrap();
+        let result = enroll_take(&store, &pipeline, EventType::Hawk, &take_signal(), None).unwrap();
         assert_eq!(result.examples, 1);
         assert!(result.similarity < 0.0);
 
@@ -356,8 +381,8 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let pipeline = pipeline();
 
-        enroll_take(&store, &pipeline, EventType::Hawk, &take_signal()).unwrap();
-        let result = enroll_take(&store, &pipeline, EventType::Hawk, &take_signal()).unwrap();
+        enroll_take(&store, &pipeline, EventType::Hawk, &take_signal(), None).unwrap();
+        let result = enroll_take(&store, &pipeline, EventType::Hawk, &take_signal(), None).unwrap();
 
         assert_eq!(result.examples, 2);
         assert!(result.similarity >= 0.0);
@@ -384,13 +409,13 @@ mod tests {
 
         assert_eq!(status_of(&store), ClassStatus::Untrained);
 
-        enroll_take(&store, &pipeline, EventType::Hawk, &take_signal()).unwrap();
+        enroll_take(&store, &pipeline, EventType::Hawk, &take_signal(), None).unwrap();
         assert_eq!(status_of(&store), ClassStatus::Inactive { needed: 2 });
 
-        enroll_take(&store, &pipeline, EventType::Hawk, &take_signal()).unwrap();
+        enroll_take(&store, &pipeline, EventType::Hawk, &take_signal(), None).unwrap();
         assert_eq!(status_of(&store), ClassStatus::Inactive { needed: 1 });
 
-        enroll_take(&store, &pipeline, EventType::Hawk, &take_signal()).unwrap();
+        enroll_take(&store, &pipeline, EventType::Hawk, &take_signal(), None).unwrap();
         // Three identical takes score a near-perfect repeat similarity against
         // each other with no competing class enrolled, so the class reads ready.
         assert_eq!(status_of(&store), ClassStatus::Ready);
@@ -401,9 +426,16 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let pipeline = pipeline();
 
-        enroll_take(&store, &pipeline, EventType::Hawk, &take_signal()).unwrap();
-        enroll_take(&store, &pipeline, EventType::Hawk, &take_signal()).unwrap();
-        enroll_take(&store, &pipeline, EventType::SnortSuck, &take_signal()).unwrap();
+        enroll_take(&store, &pipeline, EventType::Hawk, &take_signal(), None).unwrap();
+        enroll_take(&store, &pipeline, EventType::Hawk, &take_signal(), None).unwrap();
+        enroll_take(
+            &store,
+            &pipeline,
+            EventType::SnortSuck,
+            &take_signal(),
+            None,
+        )
+        .unwrap();
 
         let removed = delete(&store, Deletion::Class(EventType::Hawk)).unwrap();
         assert_eq!(removed, 2);
@@ -411,5 +443,60 @@ mod tests {
         let remaining = store.enrollments().unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].enrollment.class, EventType::SnortSuck);
+    }
+
+    /// Loudness is measured on the window that was embedded, against the floor
+    /// from before the take, without changing which embedding is stored.
+    #[test]
+    fn a_take_records_the_embedded_windows_snr_and_device() {
+        let store = Store::open_in_memory().unwrap();
+        let pipeline = pipeline();
+        // One 50 ms click is the loudest hop, but the sustained tone after it
+        // is the loudest window — and does not contain the click.
+        let mut samples = synth::white_noise(TEACH_TAKE_SAMPLES, 0.001, 1);
+        samples[..800].fill(0.9);
+        let tone = synth::sine(16_000 * 3 / 2, SAMPLE_RATE, 300.0, 0.5);
+        samples[24_000..].copy_from_slice(&tone);
+
+        let result =
+            enroll_take(&store, &pipeline, EventType::Hawk, &samples, Some(-50.0)).unwrap();
+        let peak = result.peak_dbfs.unwrap();
+        assert!((peak - -9.03).abs() < 0.1, "0.5 sine RMS, got {peak}");
+        assert!(peak_dbfs(&samples).unwrap() > peak + 5.0);
+        assert_eq!(result.peak_snr_db, Some(peak + 50.0));
+
+        let stored = &store.enrollments().unwrap()[0];
+        assert_eq!(stored.peak_dbfs, result.peak_dbfs);
+        assert_eq!(stored.peak_snr_db, result.peak_snr_db);
+        assert_eq!(
+            stored.capture_device_id,
+            Some(crate::settings::ensure_device_id(&store))
+        );
+        let expected = pipeline
+            .embed_patch(&loudest_patch(&samples).unwrap(), true)
+            .unwrap();
+        assert_eq!(stored.enrollment.embedding, expected);
+    }
+
+    /// An unknown floor yields no SNR and otherwise the same training result.
+    #[test]
+    fn a_take_without_a_floor_scores_identically() {
+        let run = |floor| {
+            let store = Store::open_in_memory().unwrap();
+            let results = [EventType::Hawk, EventType::Cough, EventType::Hawk].map(|class| {
+                enroll_take(&store, &pipeline(), class, &take_signal(), floor).unwrap()
+            });
+            let scores = results.map(|r| (r.similarity.to_bits(), r.separation.to_bits()));
+            let snrs = results.map(|r| r.peak_snr_db.is_some());
+            (scores, snrs, store.classifier_enrollments().unwrap())
+        };
+        let (with, with_snr, with_examples) = run(Some(-50.0));
+        let (without, without_snr, without_examples) = run(None);
+        assert_eq!(with, without);
+        assert_eq!((with_snr, without_snr), ([true; 3], [false; 3]));
+        assert_eq!(
+            format!("{with_examples:?}"),
+            format!("{without_examples:?}")
+        );
     }
 }

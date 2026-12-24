@@ -484,6 +484,8 @@ mod tests {
                 similarity: None,
                 separation: None,
                 peak_dbfs: None,
+                peak_snr_db: None,
+                capture_device_id: None,
                 model_version: Some("test@0"),
                 source_event_uuid: None,
                 negative_scoped: false,
