@@ -128,7 +128,8 @@ I/O path exists at all.
 
 - **History** shows today's per-class counts, a congestion score, a stacked
   7-day trend chart (per-class colors, hover for exact counts), and recent
-  events with their peak loudness in dBFS. While a sound is being analyzed a
+  events with their peak loudness in dBFS and, when the noise floor is known, in
+  dB over the room. While a sound is being analyzed a
   **🔊 heard something** line appears, so the app is not silent during the
   second or two before a classification lands.
 - **✕ Report false positive** on any recent event stops it counting — here and
@@ -146,8 +147,9 @@ I/O path exists at all.
 - **Teach mode** (Settings) trains personalized classes: pick a class, make one
   clear sound after the countdown, repeat with 3–5 varied takes until the UI
   shows good repeat similarity and separation. Raw audio is discarded; only
-  1024-value YAMNet embeddings are stored. With a PHR connected these sync, so a
-  second machine inherits your trained detector.
+  1024-value YAMNet embeddings and metadata such as each take's loudness are
+  stored. With a PHR connected the takes sync, so a second machine inherits your
+  trained detector.
 - **Pause** (15 min / 1 h / until resumed) from the tray releases the microphone
   and stops analysis entirely, then opens a fresh capture session on resume.
   Quiet hours do the same, but only once you have actually left the machine —

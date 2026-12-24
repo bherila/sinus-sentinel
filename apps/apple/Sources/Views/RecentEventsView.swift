@@ -241,8 +241,8 @@ private struct RecentEventRow: View {
 
     private var detailText: String {
         var text = "  conf \(String(format: "%.2f", event.confidence))  x\(event.burstCount)"
-        if let peak = event.peakDbfs {
-            text += "  \(String(format: "%.0f", peak)) dBFS"
+        if let loudness = loudnessLabel(peakDbfs: event.peakDbfs, peakSnrDb: event.peakSnrDb) {
+            text += "  \(loudness)"
         }
         return text
     }

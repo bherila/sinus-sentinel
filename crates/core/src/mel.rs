@@ -260,6 +260,15 @@ impl MelFrontend {
 /// stores one embedding per recording, so long recordings do not accidentally
 /// count as several independent teaching examples.
 pub fn loudest_patch(samples: &[f32]) -> Option<MelPatch> {
+    MelFrontend::new(crate::types::SAMPLE_RATE)
+        .patches(loudest_window(samples)?)
+        .into_iter()
+        .next()
+}
+
+/// The raw samples behind [`loudest_patch`], so a caller can measure exactly
+/// the audio it embeds. Selecting from the returned slice again is a no-op.
+pub fn loudest_window(samples: &[f32]) -> Option<&[f32]> {
     let patch_samples = FRAME_LEN + (PATCH_FRAMES - 1) * HOP_LEN;
     if samples.len() < patch_samples {
         return None;
@@ -272,10 +281,7 @@ pub fn loudest_patch(samples: &[f32]) -> Option<MelPatch> {
                 rms_energy(&samples[left..left + patch_samples])
                     .total_cmp(&rms_energy(&samples[right..right + patch_samples]))
             })?;
-    MelFrontend::new(crate::types::SAMPLE_RATE)
-        .patches(&samples[best_start..best_start + patch_samples])
-        .into_iter()
-        .next()
+    Some(&samples[best_start..best_start + patch_samples])
 }
 
 fn rms_energy(samples: &[f32]) -> f32 {
@@ -298,6 +304,11 @@ mod tests {
         let selected = loudest_patch(&samples).expect("complete patch");
         assert_eq!(selected.frames, PATCH_FRAMES);
         assert_eq!(selected.bands, N_MEL);
+
+        // The exposed window is the audio behind that very patch.
+        let window = loudest_window(&samples).expect("complete window");
+        assert_eq!(window.len(), patch_samples);
+        assert_eq!(loudest_patch(window).unwrap().data, selected.data);
     }
 
     #[test]

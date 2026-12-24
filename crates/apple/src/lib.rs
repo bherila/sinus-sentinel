@@ -315,6 +315,8 @@ pub struct AppleEvent {
     pub peak_dbfs: Option<f32>,
     pub mean_dbfs: Option<f32>,
     pub noise_floor_dbfs: Option<f32>,
+    /// Peak over the room floor at onset, dB.
+    pub peak_snr_db: Option<f32>,
     pub model_version: String,
     pub false_positive: bool,
     /// True only when the PHR has the event and its latest flag/correction.
@@ -341,6 +343,7 @@ impl AppleEvent {
         let event_type = value.effective_type().into();
         let original_event_type = value.event_type.into();
         let corrected_to = value.corrected_to.map(Into::into);
+        let peak_snr_db = value.peak_snr_db();
         Self {
             uuid: value.uuid,
             event_type,
@@ -354,6 +357,7 @@ impl AppleEvent {
             peak_dbfs: value.peak_dbfs,
             mean_dbfs: value.mean_dbfs,
             noise_floor_dbfs: value.noise_floor_dbfs,
+            peak_snr_db,
             model_version: value.model_version,
             false_positive: value.false_positive_at.is_some(),
             synced,
@@ -386,6 +390,13 @@ pub struct HistorySnapshot {
     /// version of this internally (to stay finite moments after midnight); this
     /// field reports the real elapsed time, including a true zero.
     pub monitored_hours: f64,
+}
+
+/// "-12 dBFS (+43 dB over room)", dropping whatever was not recorded; `None`
+/// when no level was. Exported so every shell words loudness identically.
+#[uniffi::export]
+pub fn loudness_label(peak_dbfs: Option<f32>, peak_snr_db: Option<f32>) -> Option<String> {
+    sinus_core::types::loudness_label(peak_dbfs, peak_snr_db)
 }
 
 /// Samples of lead-in the shell should discard before it starts buffering a
@@ -448,6 +459,9 @@ pub struct TeachTake {
     /// Same-class similarity minus the closest other class. `None` alongside `similarity`.
     pub separation: Option<f32>,
     pub peak_dbfs: Option<f32>,
+    /// Peak over the room floor before the take, dB. `None` for older takes and
+    /// ones taught on another device.
+    pub peak_snr_db: Option<f32>,
     pub model_version: Option<String>,
     /// Whether the PHR has this example.
     pub synced: bool,
@@ -461,6 +475,7 @@ impl From<sinus_core::store::EnrollmentSummary> for TeachTake {
             similarity: value.similarity,
             separation: value.separation,
             peak_dbfs: value.peak_dbfs,
+            peak_snr_db: value.peak_snr_db,
             model_version: value.model_version,
             synced: value.synced,
         }
@@ -576,7 +591,10 @@ pub struct TrainingGroup {
     pub event_type: AppleEventType,
     pub original_event_type: Option<AppleEventType>,
     pub created_at: String,
+    /// Loudness of the exact window this training came from.
     pub peak_dbfs: Option<f32>,
+    /// That peak over the room floor, dB.
+    pub peak_snr_db: Option<f32>,
     pub model_version: Option<String>,
     pub synced: bool,
 }
@@ -624,6 +642,7 @@ impl From<sinus_core::store::TrainingGroup> for TrainingGroup {
             original_event_type: value.original_class.map(Into::into),
             created_at: value.created_at,
             peak_dbfs: value.peak_dbfs,
+            peak_snr_db: value.peak_snr_db,
             model_version: value.model_version,
             synced: value.synced,
         }
@@ -1140,13 +1159,13 @@ impl AppleEngine {
     /// the gate, noise floor and cooldowns stay continuous — but the coughs the
     /// user deliberately performs for training must not also be logged as events.
     pub fn begin_teach_take(&self) -> Result<(), AppleEngineError> {
-        self.lock()?.set_suppress_persistence(true);
+        self.lock()?.begin_take();
         Ok(())
     }
 
     /// Abandon a take in progress and resume persisting.
     pub fn cancel_teach_take(&self) -> Result<(), AppleEngineError> {
-        self.lock()?.set_suppress_persistence(false);
+        self.lock()?.cancel_take();
         Ok(())
     }
 

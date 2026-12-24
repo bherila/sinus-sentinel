@@ -145,6 +145,14 @@ pub struct GateDiagnostics {
     pub open: bool,
 }
 
+impl GateDiagnostics {
+    /// The learned room floor, dBFS. `None` while still calibrating, when the
+    /// estimate is a configured default rather than anything heard.
+    pub fn room_floor_dbfs(&self) -> Option<f32> {
+        (!self.calibrating).then_some(self.effective_floor_db)
+    }
+}
+
 /// Adaptive-noise-floor energy gate.
 #[derive(Debug, Clone)]
 pub struct Gate {
