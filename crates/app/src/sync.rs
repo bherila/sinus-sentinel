@@ -296,7 +296,8 @@ pub struct TickOutput {
     pub mode: Mode,
     /// Badge count — events only, which is what "pending" means to a user.
     pub pending_events: usize,
-    /// The flush gate — events + tombstones + flags + enrollments.
+    /// The flush gate — events + tombstones + feedback + flags +
+    /// enrollments, as far as a flush could send them now.
     pub pending_work: usize,
     pub quiet: bool,
     pub state: SyncState,
@@ -773,6 +774,38 @@ mod tests {
             1,
             "a tick before the retry deadline must not attempt another flush"
         );
+    }
+
+    #[test]
+    fn feedback_given_in_offline_strict_waits_for_a_mode_with_a_network() {
+        let server = FailingServer::start();
+        let mut store = Store::open_in_memory().unwrap();
+        settings::set_server_url(&store, &server.url).unwrap();
+        settings::set_patient_id(&store, Some(7)).unwrap();
+        settings::set_mode(&store, Mode::OfflineStrict).unwrap();
+        store.insert_event(&sample_event("a")).unwrap();
+        store
+            .mark_uploaded(&["a".to_string()], chrono::Utc::now())
+            .unwrap();
+        assert!(
+            crate::flag::confirm_event(&store, "a")
+                .unwrap()
+                .sync_required
+        );
+
+        let token: Arc<dyn TokenStore> = Arc::new(InMemoryTokenStore::with_token("secret"));
+        let mut driver = SyncDriver::new(FlushPolicy::default(), token);
+        let sync_now = TickInput {
+            manual: true,
+            quitting: false,
+        };
+        driver.tick(&mut store, sync_now);
+        assert_eq!(server.request_count(), 0);
+        assert_eq!(store.due_feedback().unwrap().len(), 1);
+
+        settings::set_mode(&store, Mode::AutoBatch).unwrap();
+        driver.tick(&mut store, sync_now);
+        assert_eq!(server.request_count(), 1, "the feedback itself");
     }
 
     // --- check_connection -------------------------------------------------

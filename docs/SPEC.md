@@ -188,9 +188,9 @@ floor before a take is known only once startup calibration has adopted a stable
 room or, failing that, half the 10 s ambient horizon has held usable audio;
 until then `peak_snr_db` is left NULL rather than measured from the default
 floor. Unknown values, including every row from before these columns, stay NULL.
-Apart from a take's `peak_dbfs`, which syncs with the enrollment, they are local
-for now. Only the disabled loudness ranking (§4.1 ④) reads them, and only rows
-whose `capture_device_id` is this device.
+The levels and device in `event_feedback` sync with it, and a take's `peak_dbfs`
+with the enrollment (§7); the rest is local. Only the disabled loudness ranking
+(§4.1 ④) reads them, and only rows whose `capture_device_id` is this device.
 
 **False positive vs. correction.** A false positive is a misdetection: retained
 (a health record should keep the fact that the classifier erred) but excluded
@@ -199,6 +199,22 @@ label: it keeps counting, as `corrected_to`. `flag_updated_at` is stamped by
 every flag mutation *including clearing one*, which is what makes an undo
 syncable — a queue keyed on "is currently flagged" cannot represent a cleared
 flag and would leave the PHR marked forever.
+
+**Feedback.** `event_feedback` holds one canonical document per event: `none`,
+`confirmed`, `corrected` (with a target class) or `false_positive`, the event's
+original class, the embedding it was given about, and who gave it when. Classifier
+examples and the Training list are derived from these documents on read, and the
+flag columns above follow them. Undo stores `none` rather than deleting, for the
+same reason clearing a flag is stamped. A document can describe an event another
+device recorded: it then trains the matcher and appears under Training, but has no
+row in `events`, so it is in no history, count or score. A trigger removes a
+document with its event.
+
+`feedback_updated_at` is always UTC with six fractional digits, and always later
+than the answer it replaces, so that comparing the bytes compares the times.
+`synced_at` is NULL while the PHR has not seen a document; `sync_hold` and
+`sync_retry_at` keep one it refused from being sent, or counted as pending, on every
+flush (§7).
 
 ### 4.3 Sync engine — three modes
 | Mode | Behavior |
@@ -278,6 +294,15 @@ DELETE /api/phr/patients/{patient}/respiratory-events/batch   { uuids: [ ..., �
 POST   /api/phr/patients/{patient}/respiratory-events/flag-batch
        { items: [ {uuid, false_positive, corrected_to}, ≤500 ] }
   →    { flagged, results: [ {uuid, status: flagged|not_found} ] }
+GET    /api/phr/patients/{patient}/sinus-event-feedback       (ETag / If-None-Match)
+  →    { sinus_event_feedback: [ document ] }
+PUT    /api/phr/patients/{patient}/sinus-event-feedback/batch   { documents: [ document, ≤100 ] }
+  →    { results: [ {source_event_uuid, status: applied|stale|conflict|rejected,
+         code?, reason?, document} ] }
+       document: { source_event_uuid, event_type (response only), state, target_class,
+         embedding, embedding_dim, model_version, peak_dbfs, mean_dbfs,
+         noise_floor_dbfs, capture_device_id, actor_device_id, feedback_updated_at,
+         server_revision (response only) }
 GET    /api/phr/patients/{patient}/respiratory-events?from=&to=&type=&include_false_positives=
 GET    /api/phr/patients/{patient}/respiratory-events/summary?from=&to=   (daily buckets)
 
@@ -297,8 +322,24 @@ terminal client-side, so a flag on an event the server never accepted cannot
 retry forever. Reads exclude false positives by default and bucket by
 `COALESCE(corrected_to_event_type, event_type)`.
 
+**Event feedback** is last-write-wins on (`feedback_updated_at`,
+`actor_device_id`), compared bytewise by the PHR and every client. The PHR returns
+the document that stands whether or not it was the one sent, and the client adopts
+it unless the user has answered later in the meantime. Events go first, so feedback
+finds its event. Examples derived from feedback are never uploaded as enrollments;
+the client says so with `X-Sinus-Sentinel-Sync-Version: 2`, and the PHR then refuses
+enrollments with a `source_event_uuid`. A pull reloads the live matcher only if it
+changed an example. Feedback on another device's event is dropped once the PHR no
+longer lists it.
+
+A refused document is held back: 15 minutes for `clock_skew` (dated more than five
+minutes ahead; redated if this device's clock turns out to have been wrong), and 24
+hours for `event_missing` (or until the event uploads) and `invalid`.
+
 A server predating the settings/enrollment endpoints answers 404; the client
-skips those steps rather than failing the flush.
+skips those steps rather than failing the flush. Without the feedback endpoint, all
+feedback works on the device alone, flags use `flag-batch`, and the client asks again
+every six hours and at each launch.
 
 ### Table `phr_respiratory_events`
 Mirrors the client store: `id`, `phr_patient_id` FK, `client_event_uuid` (unique per patient — the idempotency key), `event_type` (string, validated against the taxonomy), `occurred_at` datetime + `tz_offset_min`, `duration_ms`, `confidence`, `burst_count`, `peak_dbfs`/`mean_dbfs`/`noise_floor_dbfs`, `source`, `device_id`, `model_version`, `false_positive_at`, `corrected_to_event_type`, `corrected_at`, timestamps. Model uses `SerializesDatesAsLocal`, `BelongsTo` PhrPatient, follows existing `Phr*` conventions; patient authorization mirrors the other PHR controllers (owner/access grants).
@@ -306,7 +347,7 @@ Mirrors the client store: `id`, `phr_patient_id` FK, `client_event_uuid` (unique
 ### Tables `phr_sinus_settings`, `phr_sinus_enrollments`
 `phr_sinus_settings`: one row per patient — a JSON `settings` document plus the client's `settings_updated_at` (the last-write-wins comparand, rejected if more than 5 minutes in the future) and the server's own `received_at`. Only detection-shaping keys sync (`sensitivity`, `quiet_start`, `quiet_end`); `server_url`, `patient_id`, `device_id`, `model_path` and `mode` are device-local — sync mode is per-machine network policy, and pulling `offline-strict` onto a second machine would silently disable its sync.
 
-`phr_sinus_enrollments`: Teach-mode examples keyed on `client_enrollment_uuid`. Both `client_enrollment_uuid` (`BINARY(16)`) and `embedding` (`VARBINARY(16384)`) are raw binary — byte-identical to the device's SQLite BLOBs, so no float is reformatted in the round trip — carried over the wire as base64. A negative may set `source_event_uuid`, linking it to the event whose misdetection produced it.
+`phr_sinus_enrollments`: Teach-mode examples keyed on `client_enrollment_uuid`. Both `client_enrollment_uuid` (`BINARY(16)`) and `embedding` (`VARBINARY(16384)`) are raw binary — byte-identical to the device's SQLite BLOBs, so no float is reformatted in the round trip — carried over the wire as base64. A negative may set `source_event_uuid`, linking it to the event whose misdetection produced it; older clients did, and current ones only delete such rows, since event feedback replaces them.
 
 The routes in `routes/api.php` of `bherila/phr`, with their form requests under `app/Http/Requests/PHR/`, are the authoritative contract.
 
@@ -318,7 +359,7 @@ A "Respiratory" card on the PHR patient page: trend chart (reuse the vitals-tren
 ## 8. Privacy & security posture
 
 1. **No raw audio persistence, no raw audio egress** — the network layer can only serialize the event and enrollment schemas; there is no code path that uploads audio. Opt-in labeling clips are local-only files, wiped by "wipe local data".
-1a. **Derived embeddings do egress, and only to a PHR the user connected.** Teach-mode enrollments sync so a personalized detector follows the user between machines. These are opaque 1024-value YAMNet vectors from which audio cannot be reconstructed; they never leave the device in offline-first-without-sync or offline-strict. The per-event embeddings retained for false-positive reporting are a separate, strictly local set, pruned after 30 days. The mic-permission string and the Settings footer must both describe this accurately — "only event metadata is ever sent" is no longer a true statement of the system.
+1a. **Derived embeddings do egress, and only to a PHR the user connected.** Teach-mode enrollments, and the embeddings of events the user gave feedback on, sync so a personalized detector follows the user between machines. These are opaque 1024-value YAMNet vectors from which audio cannot be reconstructed; they never leave the device in offline-first-without-sync or offline-strict. The embeddings of all other events are retained only so that feedback can still be given on them: a separate, strictly local set, pruned after 30 days. The mic-permission string and the Settings footer must both describe this accurately — "only event metadata is ever sent" is no longer a true statement of the system.
 2. On-device inference only. No cloud ASR/classification of any kind.
 3. macOS mic-permission usage string states plainly: "detects coughs/sniffles locally; no audio is recorded or sent." The OS mic indicator (orange dot) is on while listening. Pause, quiet hours, and the default OS low-power-mode policy release the microphone completely and open a fresh capture session on resume. Quiet hours release it once the machine has been idle for `IDLE_FOR_QUIET_HOURS` (5 min), not for the whole window: the window is a proxy for the user being away (§13 q4), and someone awake at 3am at their own keyboard is monitored like any other hour. The guarantee is therefore "the microphone is released while you are away from the machine", and the orange dot can appear inside the window — which is the honest reading, since the alternative is holding the mic open all night to discard what it hears. Whether the guarantee is in force is never inferred from the clock alone; a platform with no honest idle signal (iOS, where the device is in the user's pocket and there is no absence to detect) falls back to the literal window.
 4. Event payloads contain no free text and no identifiers beyond `device_id` (random UUID) and the patient id.
