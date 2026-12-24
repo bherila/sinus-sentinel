@@ -57,9 +57,18 @@ pub enum EventStatus {
 struct PerEventResult {
     uuid: String,
     status: EventStatus,
-    #[allow(dead_code)]
     #[serde(default)]
     reason: Option<String>,
+}
+
+/// The reason the PHR gives when an event has a field it does not know.
+const UNKNOWN_FIELD_REASON: &str = "The event contains unsupported fields.";
+
+impl PerEventResult {
+    fn is_unknown_field_rejection(&self) -> bool {
+        matches!(self.status, EventStatus::Rejected)
+            && self.reason.as_deref() == Some(UNKNOWN_FIELD_REASON)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -536,49 +545,42 @@ impl<T: TokenStore> SyncEngine<T> {
     /// Upload a batch, never letting decision uncertainty cost an event.
     ///
     /// A PHR older than those fields rejects each event that carries them, and a
-    /// rejection counts towards giving up on the event. So an event rejected with
-    /// them is sent again without them, and only that verdict counts. When a
-    /// whole batch needed that, `send_uncertainty` is cleared so the rest of the
-    /// flush does not send everything twice.
+    /// rejection counts towards giving up on the event. So events refused for
+    /// their unknown fields are sent once more without uncertainty, and only that
+    /// verdict counts. `send_uncertainty` is cleared at the same time, so a flush
+    /// does this at most once. Any other rejection stands.
     fn upload_events(
         &self,
         events: &[Event],
         send_uncertainty: &mut bool,
     ) -> Result<Vec<PerEventResult>> {
-        let mut results = self.upload_batch(
-            events
-                .iter()
-                .map(|e| UploadEvent::new(e, *send_uncertainty))
-                .collect(),
-        )?;
+        let upload = |events: &[&Event], with_uncertainty: bool| {
+            self.upload_batch(
+                events
+                    .iter()
+                    .map(|e| UploadEvent::new(e, with_uncertainty))
+                    .collect(),
+            )
+        };
+        let mut results = upload(&events.iter().collect::<Vec<_>>(), *send_uncertainty)?;
         if !*send_uncertainty {
             return Ok(results);
         }
-        let carried = events.iter().filter(|e| e.uncertainty.is_some()).count();
-        let retry: Vec<&Event> = events
+
+        let refused: Vec<&Event> = events
             .iter()
             .filter(|e| {
                 e.uncertainty.is_some()
                     && results
                         .iter()
-                        .any(|r| r.uuid == e.uuid && matches!(r.status, EventStatus::Rejected))
+                        .any(|r| r.uuid == e.uuid && r.is_unknown_field_rejection())
             })
             .collect();
-        if retry.is_empty() {
-            return Ok(results);
-        }
-
-        let retried =
-            self.upload_batch(retry.iter().map(|e| UploadEvent::new(e, false)).collect())?;
-        if retry.len() == carried
-            && retried
-                .iter()
-                .any(|r| !matches!(r.status, EventStatus::Rejected))
-        {
+        if !refused.is_empty() {
             *send_uncertainty = false;
+            results.retain(|r| !refused.iter().any(|e| e.uuid == r.uuid));
+            results.extend(upload(&refused, false)?);
         }
-        results.retain(|r| !retry.iter().any(|e| e.uuid == r.uuid));
-        results.extend(retried);
         Ok(results)
     }
 
@@ -1178,6 +1180,7 @@ mod tests {
                         // The client now checks per-item verdicts, and uuids are
                         // random, so a canned body cannot name them. This
                         // sentinel makes the mock accept whatever it was sent.
+                        // Its verdicts depend on the fields it was sent.
                         Some(body) if body == PRE_UNCERTAINTY_PHR => {
                             (200, pre_uncertainty_response(&last_body))
                         }
@@ -1266,17 +1269,16 @@ mod tests {
             .unwrap()
             .iter()
             .map(|event| {
-                let known = UNCERTAINTY_FIELDS.iter().all(|f| event.get(f).is_none());
-                // Something else is wrong with this one.
-                let valid = event["client_event_uuid"] != "bad";
-                if known && valid {
-                    serde_json::json!({"uuid": event["client_event_uuid"], "status": "accepted"})
+                let uuid = &event["client_event_uuid"];
+                let rejected = |reason: &str| {
+                    serde_json::json!({"uuid": uuid, "status": "rejected", "reason": reason})
+                };
+                if UNCERTAINTY_FIELDS.iter().any(|f| event.get(f).is_some()) {
+                    rejected("The event contains unsupported fields.")
+                } else if uuid == "bad" {
+                    rejected("The confidence is out of range.")
                 } else {
-                    serde_json::json!({
-                        "uuid": event["client_event_uuid"],
-                        "status": "rejected",
-                        "reason": "The event contains unsupported fields.",
-                    })
+                    serde_json::json!({"uuid": uuid, "status": "accepted"})
                 }
             })
             .collect();
@@ -1503,6 +1505,29 @@ mod tests {
 
         assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
         assert_eq!(store.get_event("bad").unwrap().unwrap().reject_count, 1);
+        assert_eq!(uploads(&mock).len(), 2);
+    }
+
+    /// Only unknown fields are worth a second try; a rejection for anything else
+    /// would just be repeated.
+    #[test]
+    fn other_rejections_are_not_sent_again() {
+        for result in [
+            r#"{"results":[{"uuid":"a","status":"rejected","reason":"The confidence is out of range."}]}"#,
+            r#"{"results":[{"uuid":"a","status":"rejected"}]}"#,
+        ] {
+            let mut routes = quiet_routes();
+            routes.push(("POST /api/phr/patients/7/respiratory-events/batch", result));
+            let mock = Mock::start(routes);
+
+            let mut store = Store::open_in_memory().unwrap();
+            store.insert_event(&contested_event("a")).unwrap();
+            let outcome = engine_for(mock.url.clone()).flush(&mut store).unwrap();
+
+            assert_eq!(outcome.rejected, 1);
+            assert_eq!(uploads(&mock).len(), 1);
+            assert_eq!(store.get_event("a").unwrap().unwrap().reject_count, 1);
+        }
     }
 
     #[test]
