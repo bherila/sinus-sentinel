@@ -193,8 +193,10 @@ room or, failing that, half the 10 s ambient horizon has held usable audio;
 until then `peak_snr_db` is left NULL rather than measured from the default
 floor. Unknown values, including every row from before these columns, stay NULL.
 The levels and device in `event_feedback` sync with it, and a take's `peak_dbfs`
-with the enrollment (§7); the rest is local. Only the disabled loudness ranking
-(§4.1 ④) reads them, and only rows whose `capture_device_id` is this device.
+with the enrollment (§7); the rest is local. Two things
+read them: the disabled loudness ranking (§4.1 ④), and only rows whose
+`capture_device_id` is this device; and the question asked before a
+near-duplicate take is saved (§5), which uses `peak_snr_db`.
 
 **Decision uncertainty.** `runner_up_class`, `runner_up_score`, `decision_margin`
 and `win_source` say how contested the decision was in the window that supplied
@@ -260,6 +262,7 @@ The user **records their own examples** and the app recognizes those sounds late
 - **Negative enrollment**: same flow for "sounds that must NOT count" — your keyboard, your espresso machine, a plosive-heavy spoken phrase. False-positive ✕ clicks in history also add negatives automatically.
 - **Runtime**: every gate-triggered window already produces an embedding (§4.1 stage ③, same forward pass). Classify by cosine similarity: nearest class prototype (mean of enrolled embeddings; k-NN over individual examples as a refinement) must exceed a similarity threshold **and** beat the nearest enrolled negative. Cost: a few dot products — microseconds.
 - **Instant improvement loop**: a missed event or false positive is fixed by one tap ("add as example" / "✕ not me") — the prototype updates immediately, no retrain, no model file, no version bump. Enrollment data lives in SQLite next to events.
+- **Redundant takes**: guided takes with cosine similarity above 0.98 are near-duplicates. Saving one whose peak SNR is also within 3 dB of the earlier take's (or when either SNR is unknown, as for takes from another device) asks first: keep both, replace the earlier take, or discard the new one. Until answered only its embedding is held, in memory; starting another take, resetting training or quitting discards it. A class counts as many takes toward the three-example activation threshold as can be picked with no near-duplicate pair among them, so whether it is active does not depend on the order takes were recorded or pulled in and another take never deactivates it. That count uses the synced embeddings alone, not the SNR, which stays on the recording device, so devices holding the same examples agree; the matcher and every badge use this one count, for takes recorded before the rule too. Every take still takes part in matching. A class holds 50 guided takes: saving one more deletes the most redundant (never one the class needs to stay active). Only recording deletes, one take at a time, through the normal tombstone path; a pull never trims, so devices cannot delete and re-sync in a loop, and a class can sit above 50 after one. Examples from event feedback always count as themselves and are never evicted. The limits are settings rows (`teach_duplicate_similarity`, `teach_duplicate_snr_db`, `teach_max_takes_per_class`).
 - **Personalization as a feature**: prototypes are of *your* sounds, so matching is biased toward you and against housemates/officemates polluting the log. (Honest limit: embeddings aren't a speaker-ID system — a very similar-sounding person can still match. §12.)
 - **Deliberate-vs-spontaneous caveat**: performed hawks differ acoustically from reflexive ones (well documented for voluntary vs. reflex cough). Enrollment **bootstraps**; the passive labeling loop below refines with real events. Expect to add a handful of organic examples in week one before precision settles.
 
@@ -280,7 +283,7 @@ The user **records their own examples** and the app recognizes those sounds late
 ### Settings window (egui, created on demand — renderer torn down on close)
 - PHR connection: server URL + API token (§7), patient binding, "Test connection".
 - Input device picker + live level meter + "test detection" (make a sniff, see it classify).
-- **Teach mode** (§5 Phase B-lite): guided enrollment of your own sniffs/hawks/blows (+ negatives like your keyboard); shows per-class example counts and lets you audition/delete individual examples. A class with enough takes to fire reads "ready" once most of its scored takes are good (similar to its earlier takes, distinct from other classes), otherwise "active"; this is guidance only and does not affect matching.
+- **Teach mode** (§5 Phase B-lite): guided enrollment of your own sniffs/hawks/blows (+ negatives like your keyboard); shows per-class example counts and lets you audition/delete individual examples. A class with enough takes to fire (near-duplicates counting once) reads "ready" once most of its scored takes are good (similar to its earlier takes, distinct from other classes), otherwise "active"; this is guidance only and does not affect matching.
 - Sensitivity slider; per-class enable/disable; quiet hours; auto-pause-on-call toggle.
 - Privacy panel: exactly what is stored/sent (event metadata only — show a sample JSON), clip-retention opt-in for labeling, "wipe local data".
 

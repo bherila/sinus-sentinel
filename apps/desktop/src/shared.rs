@@ -4,10 +4,11 @@
 //! doing I/O or inference. Cloning a [`SharedStatus`] shares the same state.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::Thread;
 use std::time::Duration;
 
+use sinus_app::teach::{PendingTake, TakeNote, TeachResult};
 use sinus_core::types::EventType;
 
 /// Which backbone the capture thread ended up running (SPEC §4 stage ③). Surfaced
@@ -68,6 +69,8 @@ pub enum TeachState {
     Recording,
     Saved,
     Failed,
+    /// A near-duplicate take waits in [`SharedStatus::pending_duplicate`].
+    Duplicate,
 }
 
 impl TeachState {
@@ -78,6 +81,7 @@ impl TeachState {
             TeachState::Recording => 2,
             TeachState::Saved => 3,
             TeachState::Failed => 4,
+            TeachState::Duplicate => 5,
         }
     }
 
@@ -87,6 +91,7 @@ impl TeachState {
             2 => TeachState::Recording,
             3 => TeachState::Saved,
             4 => TeachState::Failed,
+            5 => TeachState::Duplicate,
             _ => TeachState::Idle,
         }
     }
@@ -102,6 +107,8 @@ pub struct TeachFeedback {
     pub similarity: f32,
     /// Same-class similarity minus the closest other-class similarity.
     pub separation: f32,
+    /// What saving the take did beyond adding it.
+    pub note: Option<TakeNote>,
 }
 
 impl SyncStatus {
@@ -147,6 +154,11 @@ pub struct SharedStatus {
     teach_examples: Arc<AtomicUsize>,
     teach_similarity: Arc<AtomicU32>,
     teach_separation: Arc<AtomicU32>,
+    teach_note: Arc<Mutex<Option<TakeNote>>>,
+    /// Handed from the capture thread to the UI, which owns the answer: the
+    /// microphone may be released before the user gives one. In memory only, so
+    /// quitting discards the take.
+    pending_duplicate: Arc<Mutex<Option<PendingTake>>>,
     enrollment_reload: Arc<AtomicBool>,
     settings_reload: Arc<AtomicBool>,
     calibrating: Arc<AtomicBool>,
@@ -176,6 +188,8 @@ impl Default for SharedStatus {
             teach_examples: Arc::new(AtomicUsize::new(0)),
             teach_similarity: Arc::new(AtomicU32::new((-1.0f32).to_bits())),
             teach_separation: Arc::new(AtomicU32::new(0.0f32.to_bits())),
+            teach_note: Arc::new(Mutex::new(None)),
+            pending_duplicate: Arc::new(Mutex::new(None)),
             enrollment_reload: Arc::new(AtomicBool::new(false)),
             settings_reload: Arc::new(AtomicBool::new(false)),
             calibrating: Arc::new(AtomicBool::new(false)),
@@ -420,7 +434,9 @@ impl SharedStatus {
         self.quitting.load(Ordering::Relaxed)
     }
 
+    /// Starting another take discards one still waiting for an answer.
     pub fn request_teach(&self, class: EventType) {
+        *lock(&self.pending_duplicate) = None;
         let encoded = encode_event_type(class);
         self.teach_class.store(encoded, Ordering::Relaxed);
         self.teach_request.store(encoded, Ordering::Release);
@@ -443,24 +459,36 @@ impl SharedStatus {
             .store(TeachState::Recording.to_u8(), Ordering::Relaxed);
     }
 
-    #[cfg_attr(not(feature = "live-audio"), allow(dead_code))]
-    pub fn finish_teach(
-        &self,
-        class: EventType,
-        examples: usize,
-        similarity: f32,
-        separation: f32,
-    ) {
+    pub fn finish_teach(&self, result: &TeachResult) {
         self.teach_class
-            .store(encode_event_type(class), Ordering::Relaxed);
-        self.teach_examples.store(examples, Ordering::Relaxed);
+            .store(encode_event_type(result.class), Ordering::Relaxed);
+        self.teach_examples
+            .store(result.examples, Ordering::Relaxed);
         self.teach_similarity
-            .store(similarity.to_bits(), Ordering::Relaxed);
+            .store(result.similarity.to_bits(), Ordering::Relaxed);
         self.teach_separation
-            .store(separation.to_bits(), Ordering::Relaxed);
+            .store(result.separation.to_bits(), Ordering::Relaxed);
+        *lock(&self.teach_note) = result.note;
         self.teach_state
             .store(TeachState::Saved.to_u8(), Ordering::Release);
         self.notify_ui();
+    }
+
+    /// Ask the user what to do with a near-duplicate take.
+    #[cfg_attr(not(feature = "live-audio"), allow(dead_code))]
+    pub fn ask_about_duplicate(&self, pending: PendingTake) {
+        self.teach_class
+            .store(encode_event_type(pending.class()), Ordering::Relaxed);
+        *lock(&self.pending_duplicate) = Some(pending);
+        self.teach_state
+            .store(TeachState::Duplicate.to_u8(), Ordering::Release);
+        self.notify_ui();
+    }
+
+    /// The near-duplicate take waiting for an answer, if any. It stays waiting
+    /// until [`SharedStatus::reset_teach_feedback`] or another take.
+    pub fn pending_duplicate(&self) -> Option<PendingTake> {
+        lock(&self.pending_duplicate).clone()
     }
 
     #[cfg_attr(not(feature = "live-audio"), allow(dead_code))]
@@ -479,6 +507,7 @@ impl SharedStatus {
             examples: self.teach_examples.load(Ordering::Relaxed),
             similarity: f32::from_bits(self.teach_similarity.load(Ordering::Relaxed)),
             separation: f32::from_bits(self.teach_separation.load(Ordering::Relaxed)),
+            note: *lock(&self.teach_note),
         }
     }
 
@@ -551,6 +580,8 @@ impl SharedStatus {
     }
 
     pub fn reset_teach_feedback(&self) {
+        *lock(&self.pending_duplicate) = None;
+        *lock(&self.teach_note) = None;
         self.teach_request.store(0, Ordering::Relaxed);
         self.teach_state
             .store(TeachState::Idle.to_u8(), Ordering::Release);
@@ -577,6 +608,12 @@ impl SharedStatus {
         self.notify_history_changed();
         self.notify_sync();
     }
+}
+
+/// A panic elsewhere cannot leave these single-value cells half-written, so a
+/// poisoned lock is still good to use.
+fn lock<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
+    cell.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn encode_event_type(class: EventType) -> u8 {

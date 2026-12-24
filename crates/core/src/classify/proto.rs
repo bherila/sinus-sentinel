@@ -5,6 +5,8 @@
 //! winner must clear a threshold and beat competing classes/enrolled negatives.
 //! No training loop — updates are instant.
 
+use std::collections::HashMap;
+
 use crate::classify::loudness::LoudnessProfiles;
 use crate::types::EventType;
 
@@ -23,7 +25,7 @@ pub const MIN_POSITIVE_EXAMPLES: usize = 3;
 pub const NEGATIVE_VETO_THRESHOLD: f32 = 0.80;
 
 /// L2-normalize a vector (returns zeros if the input is all-zero).
-fn normalize(v: &[f32]) -> Vec<f32> {
+pub(crate) fn normalize(v: &[f32]) -> Vec<f32> {
     let norm = v.iter().map(|&x| x * x).sum::<f32>().sqrt();
     if norm <= f32::EPSILON {
         return vec![0.0; v.len()];
@@ -43,6 +45,7 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
 pub struct Prototype {
     pub class: EventType,
     pub centroid: Vec<f32>,
+    /// Examples counted toward [`MIN_POSITIVE_EXAMPLES`].
     pub examples: usize,
 }
 
@@ -143,6 +146,18 @@ impl PrototypeMatcher {
             negative_margin,
             loudness: LoudnessProfiles::default(),
         }
+    }
+
+    /// Replace how many examples each class counts toward activation. Every
+    /// example still takes part in matching. [`crate::store::Store`] supplies
+    /// counts in which near-duplicate takes are one example.
+    pub fn with_example_counts(mut self, counts: &HashMap<EventType, i64>) -> Self {
+        for prototype in &mut self.prototypes {
+            if let Some(count) = counts.get(&prototype.class) {
+                prototype.examples = *count as usize;
+            }
+        }
+        self
     }
 
     /// Attach the loudness profiles learned from the same enrollments.

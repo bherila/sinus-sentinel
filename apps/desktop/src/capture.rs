@@ -25,7 +25,7 @@ use sinus_app::monitor::prototypes_from_store;
 use sinus_app::settings;
 use sinus_app::state::local_offset_minutes;
 use sinus_app::sync::suppress_for_quiet_hours;
-use sinus_app::teach::{self, TakeBuffer};
+use sinus_app::teach::{self, TakeBuffer, TakeOutcome};
 
 use crate::shared::{ModelStatus, SharedStatus};
 
@@ -319,15 +319,11 @@ fn run(db_path: PathBuf, shared: SharedStatus) -> Result<(), String> {
                 capture.samples(),
                 capture.room_floor_dbfs(),
             ) {
-                Ok(result) => {
+                Ok(TakeOutcome::NearDuplicate(pending)) => shared.ask_about_duplicate(pending),
+                Ok(TakeOutcome::Saved(result)) => {
                     pipeline
                         .set_prototypes(prototypes_from_store(&store).map_err(|e| e.to_string())?);
-                    shared.finish_teach(
-                        result.class,
-                        result.examples,
-                        result.similarity,
-                        result.separation,
-                    );
+                    shared.finish_teach(&result);
                     // Push the new take so another machine inherits it without
                     // waiting for an unrelated event flush.
                     shared.request_sync_now();

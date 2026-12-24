@@ -17,7 +17,7 @@ use sinus_core::pipeline::{EventContext, PipelineConfig, StreamingPipeline};
 use sinus_core::store::{EventEmbeddingInsert, Store};
 use sinus_core::types::{Event, EventType, Source};
 
-use crate::teach::{self, TeachResult};
+use crate::teach::{self, DuplicateChoice, PendingTake, TakeOutcome, TeachResult};
 
 /// Cosine similarity a personalized prototype must reach to fire, and how far a
 /// negative prototype must beat the positive to veto it. Shared so the desktop
@@ -53,6 +53,9 @@ pub struct MonitoringEngine<E: Embedder> {
     suppress_persistence: bool,
     /// Room floor when the Teach take in progress began.
     take_floor_dbfs: Option<f32>,
+    /// A near-duplicate take waiting for the user's answer. In memory only, so
+    /// quitting discards it.
+    pending_duplicate: Option<PendingTake>,
 }
 
 impl<E: Embedder> MonitoringEngine<E> {
@@ -83,6 +86,7 @@ impl<E: Embedder> MonitoringEngine<E> {
             context: None,
             suppress_persistence: false,
             take_floor_dbfs: None,
+            pending_duplicate: None,
         })
     }
 
@@ -181,8 +185,10 @@ impl<E: Embedder> MonitoringEngine<E> {
     }
 
     /// Start a Teach take: suppress persistence and remember the room floor now,
-    /// before the take's own sound can move it.
+    /// before the take's own sound can move it. Starting another take discards
+    /// one still waiting for [`MonitoringEngine::resolve_duplicate`].
     pub fn begin_take(&mut self) {
+        self.pending_duplicate = None;
         self.suppress_persistence = true;
         self.take_floor_dbfs = self.pipeline.gate_diagnostics().room_floor_dbfs();
     }
@@ -201,10 +207,13 @@ impl<E: Embedder> MonitoringEngine<E> {
     }
 
     /// Score and persist a Teach take against this engine's own pipeline and store,
-    /// then reload prototypes so the new example takes effect immediately.
+    /// then reload prototypes so the new example takes effect immediately. A
+    /// near-duplicate is not stored: it waits for
+    /// [`MonitoringEngine::resolve_duplicate`] while monitoring carries on.
     /// Always clears `suppress_persistence` — a take that fails must not leave the
     /// detector permanently mute.
-    pub fn enroll_take(&mut self, class: EventType, samples: &[f32]) -> Result<TeachResult> {
+    pub fn enroll_take(&mut self, class: EventType, samples: &[f32]) -> Result<TakeOutcome> {
+        self.pending_duplicate = None;
         let result = teach::enroll_take(
             &self.store,
             &self.pipeline,
@@ -212,15 +221,37 @@ impl<E: Embedder> MonitoringEngine<E> {
             samples,
             self.take_floor_dbfs,
         )
-        .and_then(|result| {
-            self.pipeline
-                .set_prototypes(prototypes_from_store(&self.store)?);
-            Ok(result)
+        .and_then(|outcome| {
+            match &outcome {
+                TakeOutcome::Saved(_) => self.reload_enrollments()?,
+                TakeOutcome::NearDuplicate(pending) => {
+                    self.pending_duplicate = Some(pending.clone())
+                }
+            }
+            Ok(outcome)
         });
         // Cleared on both branches: a take that fails must not leave the detector
         // permanently mute (see `set_suppress_persistence` doc comment).
         self.cancel_take();
         result
+    }
+
+    /// Save the near-duplicate take the user was asked about. The question stays
+    /// open if storing it fails, so it can be answered again.
+    pub fn resolve_duplicate(&mut self, choice: DuplicateChoice) -> Result<TeachResult> {
+        let pending = self
+            .pending_duplicate
+            .as_ref()
+            .ok_or_else(|| Error::Config("no take is waiting for a decision".to_string()))?;
+        let result = teach::resolve_duplicate(&self.store, pending, choice)?;
+        self.pending_duplicate = None;
+        self.reload_enrollments()?;
+        Ok(result)
+    }
+
+    /// Drop the take the user was asked about; existing training is untouched.
+    pub fn discard_duplicate(&mut self) {
+        self.pending_duplicate = None;
     }
 
     fn persist(&mut self, detected: Vec<sinus_core::session::DetectedEvent>) -> Result<Vec<Event>> {
@@ -252,24 +283,18 @@ impl<E: Embedder> MonitoringEngine<E> {
 /// `None` when the user has taught nothing yet (in which case the pipeline runs
 /// the generic decision rules alone).
 pub fn prototypes_from_store(store: &Store) -> Result<Option<PrototypeMatcher>> {
-    let enrollments = store.classifier_enrollments()?;
-    if enrollments.is_empty() {
+    let Some(matcher) =
+        store.prototype_matcher(PROTOTYPE_SIM_THRESHOLD, PROTOTYPE_NEGATIVE_MARGIN)?
+    else {
         return Ok(None);
-    }
+    };
     // Levels are only comparable on one microphone, so the profiles are this
     // machine's own. The pipeline ignores them while loudness ranking is off.
     let loudness = LoudnessProfiles::from_samples(
         &store.classifier_loudness_samples()?,
         &crate::settings::ensure_device_id(store),
     );
-    Ok(Some(
-        PrototypeMatcher::from_enrollments(
-            &enrollments,
-            PROTOTYPE_SIM_THRESHOLD,
-            PROTOTYPE_NEGATIVE_MARGIN,
-        )
-        .with_loudness_profiles(loudness),
-    ))
+    Ok(Some(matcher.with_loudness_profiles(loudness)))
 }
 
 #[cfg(test)]
@@ -526,7 +551,7 @@ mod tests {
         engine.set_suppress_persistence(true);
 
         let samples = synth::sine(48_000, 16_000, 300.0, 0.6);
-        let result = engine.enroll_take(EventType::Cough, &samples).unwrap();
+        let result = saved(engine.enroll_take(EventType::Cough, &samples).unwrap());
 
         assert_eq!(result.class, EventType::Cough);
         assert_eq!(result.examples, 1);
@@ -576,14 +601,13 @@ mod tests {
         engine
             .push_pcm_16k(&synth::white_noise(16_000 * 5, 0.003, 3))
             .unwrap();
-        let tone = synth::sine(teach::TEACH_TAKE_SAMPLES, 16_000, 300.0, 0.3);
-        let mut snr = None;
-        for taken in 1..=3 {
+        let mut snr = 0.0;
+        // Distinct sounds at one level, so that all three count.
+        for (taken, hz) in [(1, 300.0), (2, 600.0), (3, 1000.0)] {
+            let tone = synth::sine(teach::TEACH_TAKE_SAMPLES, 16_000, hz, 0.3);
             engine.begin_take();
-            snr = engine
-                .enroll_take(EventType::Hawk, &tone)
-                .unwrap()
-                .peak_snr_db;
+            let result = saved(engine.enroll_take(EventType::Hawk, &tone).unwrap());
+            snr = result.peak_snr_db.unwrap();
             let matcher = prototypes_from_store(engine.store()).unwrap().unwrap();
             assert_eq!(matcher.loudness_profiles().is_empty(), taken < 3);
         }
@@ -595,7 +619,7 @@ mod tests {
         };
         let learned = profile(engine.store()).unwrap();
         assert_eq!(learned.examples, 3);
-        assert_eq!(Some(learned.median_peak_snr_db), snr);
+        assert!((learned.median_peak_snr_db - snr).abs() < 0.01);
 
         engine
             .store()
@@ -613,7 +637,7 @@ mod tests {
         engine.push_pcm_16k(&vec![0.0; 16_000 * 8]).unwrap();
         engine.begin_take();
         let tone = synth::sine(teach::TEACH_TAKE_SAMPLES, 16_000, 300.0, 0.3);
-        let result = engine.enroll_take(EventType::Hawk, &tone).unwrap();
+        let result = saved(engine.enroll_take(EventType::Hawk, &tone).unwrap());
         assert!(result.peak_dbfs.is_some());
         assert_eq!(result.peak_snr_db, None);
         assert_eq!(engine.store().enrollments().unwrap()[0].peak_snr_db, None);
@@ -637,12 +661,63 @@ mod tests {
         let after = engine.gate_diagnostics().room_floor_dbfs().unwrap();
         assert!(after > before + 10.0, "the tone polluted the floor");
 
-        let result = engine.enroll_take(EventType::Hawk, &tone).unwrap();
+        let result = saved(engine.enroll_take(EventType::Hawk, &tone).unwrap());
         assert_eq!(result.peak_snr_db, Some(result.peak_dbfs.unwrap() - before));
         assert!(!engine.suppress_persistence());
 
         // The remembered floor belongs to that take alone.
-        let unannounced = engine.enroll_take(EventType::Hawk, &tone).unwrap();
+        let other = synth::sine(teach::TEACH_TAKE_SAMPLES, 16_000, 1000.0, 0.3);
+        let unannounced = saved(engine.enroll_take(EventType::Hawk, &other).unwrap());
         assert_eq!(unannounced.peak_snr_db, None);
+    }
+
+    fn saved(outcome: TakeOutcome) -> TeachResult {
+        match outcome {
+            TakeOutcome::Saved(result) => result,
+            TakeOutcome::NearDuplicate(pending) => panic!("asked instead: {}", pending.question()),
+        }
+    }
+
+    /// A near-duplicate waits across the end of the session it was recorded in,
+    /// without holding up monitoring, until it is answered or superseded.
+    #[test]
+    fn a_near_duplicate_waits_for_the_user() {
+        let mut engine = engine();
+        engine.start_session(Utc::now(), 0);
+        let tone = synth::sine(teach::TEACH_TAKE_SAMPLES, 16_000, 300.0, 0.6);
+        let takes = |engine: &MonitoringEngine<BandHeuristicEmbedder>| {
+            let takes = engine.store().guided_takes(EventType::Hawk).unwrap();
+            takes.into_iter().map(|take| take.uuid).collect::<Vec<_>>()
+        };
+        // Without a floor, so that similarity alone decides.
+        let repeat = |engine: &mut MonitoringEngine<BandHeuristicEmbedder>| {
+            engine.set_suppress_persistence(true);
+            let outcome = engine.enroll_take(EventType::Hawk, &tone).unwrap();
+            assert!(matches!(outcome, TakeOutcome::NearDuplicate(_)));
+            assert!(!engine.suppress_persistence(), "monitoring carries on");
+        };
+        saved(engine.enroll_take(EventType::Hawk, &tone).unwrap());
+        let first = takes(&engine);
+        assert!(engine.resolve_duplicate(DuplicateChoice::KeepBoth).is_err());
+
+        repeat(&mut engine);
+        engine.discard_duplicate();
+        assert!(engine.resolve_duplicate(DuplicateChoice::Replace).is_err());
+
+        // Starting another take discards the one still waiting.
+        repeat(&mut engine);
+        engine.begin_take();
+        engine.cancel_take();
+        assert!(engine.resolve_duplicate(DuplicateChoice::Replace).is_err());
+        assert_eq!(takes(&engine), first);
+
+        repeat(&mut engine);
+        engine.stop_session().unwrap();
+        let result = engine.resolve_duplicate(DuplicateChoice::Replace).unwrap();
+        assert_eq!(result.examples, 1);
+        assert_eq!(takes(&engine).len(), 1);
+        assert_ne!(takes(&engine), first);
+        // Answered once.
+        assert!(engine.resolve_duplicate(DuplicateChoice::Replace).is_err());
     }
 }

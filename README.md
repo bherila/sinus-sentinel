@@ -159,7 +159,12 @@ I/O path exists at all.
   shows good repeat similarity and separation. Raw audio is discarded; only
   1024-value YAMNet embeddings and metadata such as each take's loudness are
   stored. With a PHR connected the takes sync, so a second machine inherits your
-  trained detector.
+  trained detector. A take nearly identical to an earlier one is not saved until
+  you choose to keep both, replace the earlier one or discard it (what happens if
+  you never answer), because near-identical takes count as one toward the three a
+  class needs before it can fire. This applies to takes you already have: a class
+  whose takes are nearly all the same sound shows how many varied ones it still
+  needs. A class holds 50 takes; one more replaces the most redundant.
 - **Pause** (15 min / 1 h / until resumed) from the tray releases the microphone
   and stops analysis entirely, then opens a fresh capture session on resume.
   Quiet hours do the same, but only once you have actually left the machine —
@@ -185,6 +190,15 @@ SQLite in WAL mode; events survive kill/relaunch. Detection embeddings kept so a
 recent event can be reported or recharacterized are local-only and pruned after
 30 days. Giving feedback on an event keeps its embedding, which then syncs like a
 Teach-mode enrollment when a PHR is connected.
+
+Three device-local rows in the `settings` table tune how redundant takes are
+handled; without a valid value the default applies:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `teach_duplicate_similarity` | `0.98` | Takes with a higher cosine similarity (0–1) count as one example; `1` turns near-duplicate handling off |
+| `teach_duplicate_snr_db` | `3` | Saving such a take asks first only if the peaks over room noise are within this many dB, or either is unknown |
+| `teach_max_takes_per_class` | `50` | Takes a class holds before a new one replaces the most redundant (at least 3) |
 
 ## CLI
 

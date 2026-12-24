@@ -10,7 +10,9 @@ protocol TrainingEngineProtocol: AnyObject, Sendable {
     func training() throws -> TrainingSnapshot
     func beginTeachTake() throws
     func cancelTeachTake() throws
-    func enrollTake(eventType: AppleEventType, samples: [Float]) throws -> TeachResult
+    func enrollTake(eventType: AppleEventType, samples: [Float]) throws -> TeachOutcome
+    func resolveDuplicateTake(choice: DuplicateChoice) throws -> TeachResult
+    func discardDuplicateTake() throws
     func deleteTake(id: Int64) throws -> UInt32
     func deleteClassTraining(eventType: AppleEventType) throws -> UInt32
     func deleteLearnedSuppressions() throws -> UInt32

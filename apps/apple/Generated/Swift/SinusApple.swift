@@ -659,6 +659,7 @@ public protocol AppleEngineProtocol: AnyObject, Sendable {
      * Suppress persistence for the duration of a take. Detections keep running —
      * the gate, noise floor and cooldowns stay continuous — but the coughs the
      * user deliberately performs for training must not also be logged as events.
+     * Discards a near-duplicate take still waiting for an answer.
      */
     func beginTeachTake() throws
 
@@ -704,12 +705,18 @@ public protocol AppleEngineProtocol: AnyObject, Sendable {
     func deleteTake(id: Int64) throws  -> UInt32
 
     /**
+     * Drop the take waiting for an answer, if any. Training is left as it was.
+     */
+    func discardDuplicateTake() throws
+
+    /**
      * Score and store one take of exactly `teach_take_samples()` samples, then
-     * reload the live detector's prototypes. Always resumes persistence, including
+     * reload the live detector's prototypes — or, if it nearly repeats an earlier
+     * take, store nothing and return the question to ask. Always resumes persistence, including
      * on failure — `MonitoringEngine::enroll_take` clears `suppress_persistence`
      * on both the success and error paths, so there is nothing left to reset here.
      */
-    func enrollTake(eventType: AppleEventType, samples: [Float]) throws  -> TeachResult
+    func enrollTake(eventType: AppleEventType, samples: [Float]) throws  -> TeachOutcome
 
     func getSetting(key: String) throws  -> String?
 
@@ -769,6 +776,13 @@ public protocol AppleEngineProtocol: AnyObject, Sendable {
      * for the rules.
      */
     func reportFalsePositive(eventUuid: String) throws  -> AppleFeedbackResult
+
+    /**
+     * Save the take `enroll_take` last returned as a near-duplicate, and reload
+     * the live detector's prototypes. Fails if none is waiting; if storing it
+     * fails, it stays waiting so the call can be repeated.
+     */
+    func resolveDuplicateTake(choice: DuplicateChoice) throws  -> TeachResult
 
     func sensitivity() throws  -> Float
 
@@ -894,6 +908,7 @@ public convenience init(config: AppleEngineConfig, model: ModelRunner)throws  {
      * Suppress persistence for the duration of a take. Detections keep running —
      * the gate, noise floor and cooldowns stay continuous — but the coughs the
      * user deliberately performs for training must not also be logged as events.
+     * Discards a near-duplicate take still waiting for an answer.
      */
 open func beginTeachTake()throws   {try rustCallWithError(FfiConverterTypeAppleEngineError_lift) {
         uniffiCallStatus in
@@ -997,13 +1012,25 @@ open func deleteTake(id: Int64)throws  -> UInt32  {
 }
 
     /**
+     * Drop the take waiting for an answer, if any. Training is left as it was.
+     */
+open func discardDuplicateTake()throws   {try rustCallWithError(FfiConverterTypeAppleEngineError_lift) {
+        uniffiCallStatus in
+    uniffi_sinus_apple_fn_method_appleengine_discard_duplicate_take(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+
+    /**
      * Score and store one take of exactly `teach_take_samples()` samples, then
-     * reload the live detector's prototypes. Always resumes persistence, including
+     * reload the live detector's prototypes — or, if it nearly repeats an earlier
+     * take, store nothing and return the question to ask. Always resumes persistence, including
      * on failure — `MonitoringEngine::enroll_take` clears `suppress_persistence`
      * on both the success and error paths, so there is nothing left to reset here.
      */
-open func enrollTake(eventType: AppleEventType, samples: [Float])throws  -> TeachResult  {
-    return try  FfiConverterTypeTeachResult_lift(try rustCallWithError(FfiConverterTypeAppleEngineError_lift) {
+open func enrollTake(eventType: AppleEventType, samples: [Float])throws  -> TeachOutcome  {
+    return try  FfiConverterTypeTeachOutcome_lift(try rustCallWithError(FfiConverterTypeAppleEngineError_lift) {
         uniffiCallStatus in
     uniffi_sinus_apple_fn_method_appleengine_enroll_take(
             self.uniffiCloneHandle(),
@@ -1168,6 +1195,21 @@ open func reportFalsePositive(eventUuid: String)throws  -> AppleFeedbackResult  
     uniffi_sinus_apple_fn_method_appleengine_report_false_positive(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(eventUuid),uniffiCallStatus
+    )
+})
+}
+
+    /**
+     * Save the take `enroll_take` last returned as a near-duplicate, and reload
+     * the live detector's prototypes. Fails if none is waiting; if storing it
+     * fails, it stays waiting so the call can be repeated.
+     */
+open func resolveDuplicateTake(choice: DuplicateChoice)throws  -> TeachResult  {
+    return try  FfiConverterTypeTeachResult_lift(try rustCallWithError(FfiConverterTypeAppleEngineError_lift) {
+        uniffiCallStatus in
+    uniffi_sinus_apple_fn_method_appleengine_resolve_duplicate_take(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeDuplicateChoice_lower(choice),uniffiCallStatus
     )
 })
 }
@@ -2999,6 +3041,83 @@ public func FfiConverterTypeDayBucket_lower(_ value: DayBucket) -> RustBuffer {
 
 
 /**
+ * The question a near-duplicate take puts to the user.
+ */
+public struct DuplicateTake: Equatable, Hashable {
+    public let eventType: AppleEventType
+    /**
+     * Asks whether to keep, replace or discard, in the wording every shell uses.
+     */
+    public let question: String
+    /**
+     * When the earlier take was recorded, RFC3339.
+     */
+    public let earlierCreatedAt: String
+    public let similarity: Float
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(eventType: AppleEventType,
+        /**
+         * Asks whether to keep, replace or discard, in the wording every shell uses.
+         */question: String,
+        /**
+         * When the earlier take was recorded, RFC3339.
+         */earlierCreatedAt: String, similarity: Float) {
+        self.eventType = eventType
+        self.question = question
+        self.earlierCreatedAt = earlierCreatedAt
+        self.similarity = similarity
+    }
+
+
+
+
+}
+
+#if compiler(>=6)
+extension DuplicateTake: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDuplicateTake: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DuplicateTake {
+        return
+            try DuplicateTake(
+                eventType: FfiConverterTypeAppleEventType.read(from: &buf),
+                question: FfiConverterString.read(from: &buf),
+                earlierCreatedAt: FfiConverterString.read(from: &buf),
+                similarity: FfiConverterFloat.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: DuplicateTake, into buf: inout [UInt8]) {
+        FfiConverterTypeAppleEventType.write(value.eventType, into: &buf)
+        FfiConverterString.write(value.question, into: &buf)
+        FfiConverterString.write(value.earlierCreatedAt, into: &buf)
+        FfiConverterFloat.write(value.similarity, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDuplicateTake_lift(_ buf: RustBuffer) throws -> DuplicateTake {
+    return try FfiConverterTypeDuplicateTake.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDuplicateTake_lower(_ value: DuplicateTake) -> RustBuffer {
+    return FfiConverterTypeDuplicateTake.lower(value)
+}
+
+
+/**
  * Everything the menu bar renders, in one read, so a UI refresh is one FFI
  * call rather than six.
  */
@@ -3674,7 +3793,8 @@ public func FfiConverterTypeSyncStatusSnapshot_lower(_ value: SyncStatusSnapshot
 public struct TeachResult: Equatable, Hashable {
     public let eventType: AppleEventType
     /**
-     * Total positive takes for this class, including the one just recorded.
+     * Positive examples counting toward activation for this class, including the
+     * take just recorded. Near-duplicate takes count once.
      */
     public let examples: UInt32
     /**
@@ -3688,12 +3808,18 @@ public struct TeachResult: Equatable, Hashable {
      * this and `ClassTraining::status` cannot disagree.
      */
     public let good: Bool
+    /**
+     * What saving it did beyond adding it, worded for the user: an earlier take
+     * it replaced, or one it only counts together with.
+     */
+    public let note: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(eventType: AppleEventType,
         /**
-         * Total positive takes for this class, including the one just recorded.
+         * Positive examples counting toward activation for this class, including the
+         * take just recorded. Near-duplicate takes count once.
          */examples: UInt32,
         /**
          * Negative when this was the class's first take — nothing existed to score against.
@@ -3701,13 +3827,18 @@ public struct TeachResult: Equatable, Hashable {
         /**
          * Whether the class is `TrainingStatus::Ready` with this take included, so
          * this and `ClassTraining::status` cannot disagree.
-         */good: Bool) {
+         */good: Bool,
+        /**
+         * What saving it did beyond adding it, worded for the user: an earlier take
+         * it replaced, or one it only counts together with.
+         */note: String?) {
         self.eventType = eventType
         self.examples = examples
         self.similarity = similarity
         self.separation = separation
         self.peakDbfs = peakDbfs
         self.good = good
+        self.note = note
     }
 
 
@@ -3731,7 +3862,8 @@ public struct FfiConverterTypeTeachResult: FfiConverterRustBuffer {
                 similarity: FfiConverterFloat.read(from: &buf),
                 separation: FfiConverterFloat.read(from: &buf),
                 peakDbfs: FfiConverterOptionFloat.read(from: &buf),
-                good: FfiConverterBool.read(from: &buf)
+                good: FfiConverterBool.read(from: &buf),
+                note: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -3742,6 +3874,7 @@ public struct FfiConverterTypeTeachResult: FfiConverterRustBuffer {
         FfiConverterFloat.write(value.separation, into: &buf)
         FfiConverterOptionFloat.write(value.peakDbfs, into: &buf)
         FfiConverterBool.write(value.good, into: &buf)
+        FfiConverterOptionString.write(value.note, into: &buf)
     }
 }
 
@@ -4565,6 +4698,81 @@ public func FfiConverterTypeAppleTrainingEffect_lower(_ value: AppleTrainingEffe
 
 
 /**
+ * How to save a near-duplicate take. Mirrors `sinus_app::teach::DuplicateChoice`.
+ */
+
+public enum DuplicateChoice: Equatable, Hashable, CaseIterable {
+
+    /**
+     * Store it beside the earlier take; together they count as one example.
+     */
+    case keepBoth
+    /**
+     * Store it and delete the earlier take.
+     */
+    case replace
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension DuplicateChoice: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDuplicateChoice: FfiConverterRustBuffer {
+    typealias SwiftType = DuplicateChoice
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DuplicateChoice {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        case 1: return .keepBoth
+
+        case 2: return .replace
+
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: DuplicateChoice, into buf: inout [UInt8]) {
+        switch value {
+
+
+        case .keepBoth:
+            writeInt(&buf, Int32(1))
+
+
+        case .replace:
+            writeInt(&buf, Int32(2))
+
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDuplicateChoice_lift(_ buf: RustBuffer) throws -> DuplicateChoice {
+    return try FfiConverterTypeDuplicateChoice.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDuplicateChoice_lower(_ value: DuplicateChoice) -> RustBuffer {
+    return FfiConverterTypeDuplicateChoice.lower(value)
+}
+
+
+
+/**
  * The durable origin of one user-visible training group.
  */
 
@@ -4961,6 +5169,86 @@ public func FfiConverterTypeSyncState_lower(_ value: SyncState) -> RustBuffer {
 
 
 
+/**
+ * What became of a recorded take.
+ */
+
+public enum TeachOutcome: Equatable, Hashable {
+
+    case saved(result: TeachResult
+    )
+    /**
+     * Nothing was stored: the take nearly repeats an earlier one. The engine
+     * holds its embedding — never its audio — until `resolve_duplicate_take`,
+     * `discard_duplicate_take` or the next take, and quitting discards it.
+     */
+    case nearDuplicate(duplicate: DuplicateTake
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension TeachOutcome: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTeachOutcome: FfiConverterRustBuffer {
+    typealias SwiftType = TeachOutcome
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TeachOutcome {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        case 1: return .saved(result: try FfiConverterTypeTeachResult.read(from: &buf)
+        )
+
+        case 2: return .nearDuplicate(duplicate: try FfiConverterTypeDuplicateTake.read(from: &buf)
+        )
+
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: TeachOutcome, into buf: inout [UInt8]) {
+        switch value {
+
+
+        case let .saved(result):
+            writeInt(&buf, Int32(1))
+            FfiConverterTypeTeachResult.write(result, into: &buf)
+
+
+        case let .nearDuplicate(duplicate):
+            writeInt(&buf, Int32(2))
+            FfiConverterTypeDuplicateTake.write(duplicate, into: &buf)
+
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTeachOutcome_lift(_ buf: RustBuffer) throws -> TeachOutcome {
+    return try FfiConverterTypeTeachOutcome.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTeachOutcome_lower(_ value: TeachOutcome) -> RustBuffer {
+    return FfiConverterTypeTeachOutcome.lower(value)
+}
+
+
+
 public
 enum TokenError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
 
@@ -5047,7 +5335,8 @@ public enum TrainingStatus: Equatable, Hashable {
      */
     case untrained
     /**
-     * Some takes, but fewer than `teach_min_takes()`; `needed` more to go.
+     * Some takes, but fewer than `teach_min_takes()` that count — near-duplicates
+     * count once — so there may be more takes than `needed` suggests.
      */
     case inactive(needed: UInt32
     )
@@ -5501,8 +5790,8 @@ public func teachCountdownSamples() -> UInt32  {
 })
 }
 /**
- * Takes a class needs before it can fire on its own — what "2 more takes"
- * counts down to in the UI.
+ * Takes a class needs before it can fire on its own, near-duplicates counting
+ * once — what "2 more takes" counts down to in the UI.
  */
 public func teachMinTakes() -> UInt32  {
     return try!  FfiConverterUInt32.lift(try! rustCall() {
@@ -5544,13 +5833,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_sinus_apple_checksum_func_teach_countdown_samples() != 54309) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_sinus_apple_checksum_func_teach_min_takes() != 34611) {
+    if (uniffi_sinus_apple_checksum_func_teach_min_takes() != 1130) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_sinus_apple_checksum_func_teach_take_samples() != 7616) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_sinus_apple_checksum_method_appleengine_begin_teach_take() != 42825) {
+    if (uniffi_sinus_apple_checksum_method_appleengine_begin_teach_take() != 62319) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_sinus_apple_checksum_method_appleengine_cancel_teach_take() != 51427) {
@@ -5574,7 +5863,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_sinus_apple_checksum_method_appleengine_delete_take() != 42836) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_sinus_apple_checksum_method_appleengine_enroll_take() != 37991) {
+    if (uniffi_sinus_apple_checksum_method_appleengine_discard_duplicate_take() != 43067) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_sinus_apple_checksum_method_appleengine_enroll_take() != 39361) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_sinus_apple_checksum_method_appleengine_get_setting() != 50547) {
@@ -5614,6 +5906,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_sinus_apple_checksum_method_appleengine_report_false_positive() != 32853) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_sinus_apple_checksum_method_appleengine_resolve_duplicate_take() != 58195) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_sinus_apple_checksum_method_appleengine_sensitivity() != 54494) {

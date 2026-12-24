@@ -424,8 +424,8 @@ pub fn teach_take_samples() -> u32 {
     sinus_app::teach::TEACH_TAKE_SAMPLES as u32
 }
 
-/// Takes a class needs before it can fire on its own — what "2 more takes"
-/// counts down to in the UI.
+/// Takes a class needs before it can fire on its own, near-duplicates counting
+/// once — what "2 more takes" counts down to in the UI.
 #[uniffi::export]
 pub fn teach_min_takes() -> u32 {
     sinus_app::teach::MIN_TAKES as u32
@@ -436,7 +436,8 @@ pub fn teach_min_takes() -> u32 {
 pub enum TrainingStatus {
     /// No takes recorded.
     Untrained,
-    /// Some takes, but fewer than `teach_min_takes()`; `needed` more to go.
+    /// Some takes, but fewer than `teach_min_takes()` that count — near-duplicates
+    /// count once — so there may be more takes than `needed` suggests.
     Inactive { needed: u32 },
     /// Enough takes to fire, but at most half of the scored ones are clean.
     Active,
@@ -517,7 +518,8 @@ pub struct TrainingSnapshot {
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct TeachResult {
     pub event_type: AppleEventType,
-    /// Total positive takes for this class, including the one just recorded.
+    /// Positive examples counting toward activation for this class, including the
+    /// take just recorded. Near-duplicate takes count once.
     pub examples: u32,
     /// Negative when this was the class's first take — nothing existed to score against.
     pub similarity: f32,
@@ -526,6 +528,9 @@ pub struct TeachResult {
     /// Whether the class is `TrainingStatus::Ready` with this take included, so
     /// this and `ClassTraining::status` cannot disagree.
     pub good: bool,
+    /// What saving it did beyond adding it, worded for the user: an earlier take
+    /// it replaced, or one it only counts together with.
+    pub note: Option<String>,
 }
 
 impl From<sinus_app::teach::TeachResult> for TeachResult {
@@ -538,6 +543,68 @@ impl From<sinus_app::teach::TeachResult> for TeachResult {
             separation: value.separation,
             peak_dbfs: value.peak_dbfs,
             good,
+            note: value.note.map(|note| note.text().to_string()),
+        }
+    }
+}
+
+/// What became of a recorded take.
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum TeachOutcome {
+    Saved {
+        result: TeachResult,
+    },
+    /// Nothing was stored: the take nearly repeats an earlier one. The engine
+    /// holds its embedding — never its audio — until `resolve_duplicate_take`,
+    /// `discard_duplicate_take` or the next take, and quitting discards it.
+    NearDuplicate {
+        duplicate: DuplicateTake,
+    },
+}
+
+/// The question a near-duplicate take puts to the user.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct DuplicateTake {
+    pub event_type: AppleEventType,
+    /// Asks whether to keep, replace or discard, in the wording every shell uses.
+    pub question: String,
+    /// When the earlier take was recorded, RFC3339.
+    pub earlier_created_at: String,
+    pub similarity: f32,
+}
+
+impl From<sinus_app::teach::TakeOutcome> for TeachOutcome {
+    fn from(value: sinus_app::teach::TakeOutcome) -> Self {
+        match value {
+            sinus_app::teach::TakeOutcome::Saved(result) => Self::Saved {
+                result: result.into(),
+            },
+            sinus_app::teach::TakeOutcome::NearDuplicate(pending) => Self::NearDuplicate {
+                duplicate: DuplicateTake {
+                    event_type: pending.class().into(),
+                    question: pending.question(),
+                    similarity: pending.similarity,
+                    earlier_created_at: pending.duplicate_created_at,
+                },
+            },
+        }
+    }
+}
+
+/// How to save a near-duplicate take. Mirrors `sinus_app::teach::DuplicateChoice`.
+#[derive(Debug, Clone, Copy, uniffi::Enum)]
+pub enum DuplicateChoice {
+    /// Store it beside the earlier take; together they count as one example.
+    KeepBoth,
+    /// Store it and delete the earlier take.
+    Replace,
+}
+
+impl From<DuplicateChoice> for sinus_app::teach::DuplicateChoice {
+    fn from(value: DuplicateChoice) -> Self {
+        match value {
+            DuplicateChoice::KeepBoth => Self::KeepBoth,
+            DuplicateChoice::Replace => Self::Replace,
         }
     }
 }
@@ -1181,6 +1248,7 @@ impl AppleEngine {
     /// Suppress persistence for the duration of a take. Detections keep running —
     /// the gate, noise floor and cooldowns stay continuous — but the coughs the
     /// user deliberately performs for training must not also be logged as events.
+    /// Discards a near-duplicate take still waiting for an answer.
     pub fn begin_teach_take(&self) -> Result<(), AppleEngineError> {
         self.lock()?.begin_take();
         Ok(())
@@ -1193,14 +1261,15 @@ impl AppleEngine {
     }
 
     /// Score and store one take of exactly `teach_take_samples()` samples, then
-    /// reload the live detector's prototypes. Always resumes persistence, including
+    /// reload the live detector's prototypes — or, if it nearly repeats an earlier
+    /// take, store nothing and return the question to ask. Always resumes persistence, including
     /// on failure — `MonitoringEngine::enroll_take` clears `suppress_persistence`
     /// on both the success and error paths, so there is nothing left to reset here.
     pub fn enroll_take(
         &self,
         event_type: AppleEventType,
         samples: Vec<f32>,
-    ) -> Result<TeachResult, AppleEngineError> {
+    ) -> Result<TeachOutcome, AppleEngineError> {
         // A short buffer would still produce a take — Rust just picks the loudest
         // window out of whatever it got — so a Swift bug that hands over, say, one
         // second instead of three would silently degrade scores instead of failing
@@ -1214,8 +1283,24 @@ impl AppleEngine {
                 ),
             });
         }
-        let result = self.lock()?.enroll_take(event_type.into(), &samples)?;
-        Ok(result.into())
+        let outcome = self.lock()?.enroll_take(event_type.into(), &samples)?;
+        Ok(outcome.into())
+    }
+
+    /// Save the take `enroll_take` last returned as a near-duplicate, and reload
+    /// the live detector's prototypes. Fails if none is waiting; if storing it
+    /// fails, it stays waiting so the call can be repeated.
+    pub fn resolve_duplicate_take(
+        &self,
+        choice: DuplicateChoice,
+    ) -> Result<TeachResult, AppleEngineError> {
+        Ok(self.lock()?.resolve_duplicate(choice.into())?.into())
+    }
+
+    /// Drop the take waiting for an answer, if any. Training is left as it was.
+    pub fn discard_duplicate_take(&self) -> Result<(), AppleEngineError> {
+        self.lock()?.discard_duplicate();
+        Ok(())
     }
 
     /// Remove one take by its `TeachTake::id` — the "delete this recording" row
@@ -1486,6 +1571,8 @@ impl AppleEngine {
     fn delete_training(&self, what: sinus_app::teach::Deletion) -> Result<u32, AppleEngineError> {
         let mut engine = self.lock()?;
         let removed = sinus_app::teach::delete(engine.store(), what)?;
+        // A question about training that was just reset is no longer worth asking.
+        engine.discard_duplicate();
         engine.reload_enrollments()?;
         Ok(removed as u32)
     }
@@ -2418,8 +2505,58 @@ mod tests {
 
     /// A take loud enough for `loudest_patch` to select, exactly
     /// `teach_take_samples()` long.
-    fn take_signal() -> Vec<f32> {
-        sinus_core::synth::sine(teach_take_samples() as usize, 16_000, 300.0, 0.6)
+    fn take_signal(hz: f32) -> Vec<f32> {
+        sinus_core::synth::sine(teach_take_samples() as usize, 16_000, hz, 0.6)
+    }
+
+    fn save_take(engine: &AppleEngine, hz: f32) -> TeachResult {
+        let outcome = engine.enroll_take(AppleEventType::Hawk, take_signal(hz));
+        match outcome.unwrap() {
+            TeachOutcome::Saved { result } => result,
+            TeachOutcome::NearDuplicate { duplicate } => panic!("{}", duplicate.question),
+        }
+    }
+
+    #[test]
+    fn a_near_duplicate_take_is_asked_about_before_it_is_stored() {
+        let (engine, dir) = temp_engine();
+        let takes = || engine.training().unwrap().groups.len();
+        let repeat = || {
+            let outcome = engine.enroll_take(AppleEventType::Hawk, take_signal(300.0));
+            match outcome.unwrap() {
+                TeachOutcome::Saved { result } => panic!("saved without asking: {result:?}"),
+                TeachOutcome::NearDuplicate { duplicate } => duplicate,
+            }
+        };
+        assert_eq!(save_take(&engine, 300.0).note, None);
+
+        let duplicate = repeat();
+        assert!(matches!(duplicate.event_type, AppleEventType::Hawk));
+        assert!(duplicate.similarity > 0.98);
+        assert_eq!(takes(), 1);
+        engine.discard_duplicate_take().unwrap();
+        assert!(engine
+            .resolve_duplicate_take(DuplicateChoice::KeepBoth)
+            .is_err());
+        assert_eq!(takes(), 1);
+
+        repeat();
+        let kept = engine
+            .resolve_duplicate_take(DuplicateChoice::KeepBoth)
+            .unwrap();
+        assert_eq!(kept.examples, 1);
+        assert!(kept.note.is_some());
+        assert_eq!(takes(), 2);
+
+        // Resetting the class withdraws the question.
+        repeat();
+        engine.delete_class_training(AppleEventType::Hawk).unwrap();
+        assert!(engine
+            .resolve_duplicate_take(DuplicateChoice::Replace)
+            .is_err());
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2459,17 +2596,11 @@ mod tests {
     fn enrolling_takes_moves_a_class_off_untrained() {
         let (engine, dir) = temp_engine();
 
-        let first = engine
-            .enroll_take(AppleEventType::Hawk, take_signal())
-            .unwrap();
+        let first = save_take(&engine, 300.0);
         assert_eq!(first.examples, 1);
-        let second = engine
-            .enroll_take(AppleEventType::Hawk, take_signal())
-            .unwrap();
+        let second = save_take(&engine, 600.0);
         assert_eq!(second.examples, 2);
-        let third = engine
-            .enroll_take(AppleEventType::Hawk, take_signal())
-            .unwrap();
+        let third = save_take(&engine, 1000.0);
         assert_eq!(third.examples, 3);
 
         let training = engine.training().unwrap();

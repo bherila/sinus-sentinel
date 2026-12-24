@@ -4,6 +4,7 @@
 //!   backbones) producing per-window features.
 //! - [`native`]: Phase A native head mapping AudioSet scores to our classes.
 //! - [`proto`]: Phase B-lite few-shot [`PrototypeMatcher`].
+//! - [`takes`]: which guided Teach takes are redundant.
 //! - [`decision`]: stage-④ [`DecisionEngine`] (thresholds, weak-class coincidence,
 //!   speech guard).
 //! - [`loudness`]: disabled-by-default ranking of the candidates [`decision`]
@@ -15,6 +16,7 @@ pub mod embed;
 pub mod loudness;
 pub mod native;
 pub mod proto;
+pub mod takes;
 pub mod uncertainty;
 
 #[cfg(feature = "onnx")]
@@ -27,3 +29,4 @@ pub use loudness::{
 };
 pub use native::{AudiosetMap, NativeScores};
 pub use proto::{cosine, Enrollment, Prototype, PrototypeMatcher};
+pub use takes::TakePolicy;

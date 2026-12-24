@@ -5,6 +5,9 @@
 //! the defaults live here once rather than being re-derived per shell. A missing
 //! or malformed row always falls back to the documented default instead of
 //! failing — settings are advisory, and a corrupt value must not stop capture.
+//!
+//! The limits on redundant Teach takes are the exception: the matcher itself
+//! needs them, so their rows are read by `sinus_core::classify::takes`.
 
 use chrono::{DateTime, Utc};
 
