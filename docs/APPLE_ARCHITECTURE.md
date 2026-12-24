@@ -240,9 +240,10 @@ allocator:
   `MLMultiArray` subscript boxes each element in an `NSNumber` — roughly 1,500
   allocations per inference, on every gate-active window.
 
-Projections (`history`) read through a second SQLite connection rather than the
-mutex that serializes the detector. WAL readers never block on the writer, so a
-UI refresh cannot stall behind a Core ML inference holding the engine lock.
+Projections (`history`, `day_events`) read through a second SQLite connection
+rather than the mutex that serializes the detector. WAL readers never block on
+the writer, so a UI refresh cannot stall behind a Core ML inference holding the
+engine lock.
 
 ## Monitoring through screen lock
 

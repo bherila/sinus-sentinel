@@ -291,6 +291,7 @@ The user **records their own examples** and the app recognizes those sounds late
 - **Today**: timeline strip (dots colored by type, hover = time/confidence/duration), counts by type.
 - **Trends**: 7/30-day stacked bars by type + congestion-score line; monitored-hours overlay so a quiet *unmonitored* day isn't a "good" day.
 - **Event list**: filter by type/date; per-event ✕ false-positive (feeds Phase B, tombstones).
+- **Day list** (SwiftUI): one local day's events, newest first, all types or one, opened from a bar of the 7-day chart or from Browse by Day, with previous/next day controls. It has the same actions as the recent list, so an event of any age can be corrected. The rules live in `day_events_at_offset` (`crates/app/src/state.rs`): the day starts at the same UTC offset as its bar; the type is the corrected one; reported misdetections are listed and deleted events are not; events judged while the list is open stay on it even when their type no longer matches; a list cut at its limit says how many events there are.
 - **Needs review**: a filter over the past week's events that carry decision uncertainty and have no feedback yet, most uncertain first, at most 50. The rules live in `crates/app/src/review.rs`:
   1. margin under 0.10, smallest first;
   2. then confidence under 0.40 (native) or 0.72 (prototype), furthest below first;

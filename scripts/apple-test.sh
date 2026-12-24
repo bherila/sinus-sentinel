@@ -49,6 +49,7 @@ model_sources=(
   "$source_root/Models/ServerUrlNormalizer.swift"
   "$source_root/Models/DevicePairing.swift"
   "$source_root/Models/EventTypeDisplay.swift"
+  "$source_root/Models/DayName.swift"
   "$source_root/Models/HistoryEngineProtocol.swift"
   "$source_root/Models/HistoryModel.swift"
   "$source_root/Models/TrainingEngineProtocol.swift"

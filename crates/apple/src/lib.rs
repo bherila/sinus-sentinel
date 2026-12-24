@@ -11,14 +11,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use sinus_app::instance::InstanceGuard;
 use sinus_app::monitor::{MonitoringConfig, MonitoringEngine};
 use sinus_app::sync::{FlushPolicy, SyncDriver, TickInput};
 use sinus_core::classify::embed::{Embedder, WindowFeatures, AUDIOSET_CLASSES, EMBED_DIM};
 use sinus_core::error::{Error as CoreError, Result as CoreResult};
 use sinus_core::mel::MelPatch;
-use sinus_core::store::Store;
+use sinus_core::store::{EventWithSyncStatus, Store};
 use sinus_core::token::TokenStore;
 use sinus_core::types::{Event, EventType, Source};
 use thiserror::Error;
@@ -338,6 +338,12 @@ impl From<Event> for AppleEvent {
     }
 }
 
+impl From<EventWithSyncStatus> for AppleEvent {
+    fn from(value: EventWithSyncStatus) -> Self {
+        Self::from_event_and_sync_status(value.event, value.synced, value.confirmed)
+    }
+}
+
 impl AppleEvent {
     fn from_event_and_sync_status(value: Event, synced: bool, confirmed: bool) -> Self {
         let event_type = value.effective_type().into();
@@ -401,6 +407,38 @@ pub struct HistorySnapshot {
     /// version of this internally (to stay finite moments after midnight); this
     /// field reports the real elapsed time, including a true zero.
     pub monitored_hours: f64,
+}
+
+/// Which events of a day `AppleEngine::day_events` lists.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct DayQuery {
+    /// A `DayBucket` or `DayEvents` date; `None` for today.
+    pub date_iso8601: Option<String>,
+    /// Only events currently labelled as this type; `None` for every type.
+    pub event_type: Option<AppleEventType>,
+    /// Uuids to list whatever their type, so that an event corrected from a
+    /// filtered list stays on it.
+    pub keep_uuids: Vec<String>,
+    /// Most events to return. Raise it to see more of a long day.
+    pub limit: u32,
+}
+
+/// One local day's events, newest first. Reported false positives are listed, so
+/// they can be undone; deleted events are not.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct DayEvents {
+    pub date_iso8601: String,
+    /// 0 for today, 1 for yesterday.
+    pub days_ago: u32,
+    /// `None` when nothing was recorded before this day.
+    pub previous_date_iso8601: Option<String>,
+    /// `None` when this is today.
+    pub next_date_iso8601: Option<String>,
+    pub events: Vec<AppleEvent>,
+    /// How many events matched, including any `limit` left out.
+    pub total: u64,
+    /// Whether `limit` left any out.
+    pub has_more: bool,
 }
 
 /// "-12 dBFS (+43 dB over room)", dropping whatever was not recorded; `None`
@@ -1064,23 +1102,13 @@ impl AppleEngine {
                 RECENT_EVENT_LIMIT,
             )?
             .into_iter()
-            .map(|stored| {
-                AppleEvent::from_event_and_sync_status(
-                    stored.event,
-                    stored.synced,
-                    stored.confirmed,
-                )
-            })
+            .map(Into::into)
             .collect();
         let needs_review = sinus_app::review::needs_review(&store, now)?
             .into_iter()
             .map(|item| AppleReviewItem {
                 explanation: item.explanation(),
-                event: AppleEvent::from_event_and_sync_status(
-                    item.stored.event,
-                    item.stored.synced,
-                    item.stored.confirmed,
-                ),
+                event: item.stored.into(),
             })
             .collect();
         let monitored_hours = (now
@@ -1104,6 +1132,49 @@ impl AppleEngine {
                 monitored_hours.max(0.1),
             ),
             monitored_hours,
+        })
+    }
+
+    /// One local day's events, for browsing and correcting anything older than
+    /// `HistorySnapshot::recent_events`. Uses the same day boundaries as
+    /// `history`, so pass the same offset.
+    pub fn day_events(
+        &self,
+        query: DayQuery,
+        now_epoch_ms: i64,
+        timezone_offset_minutes: i32,
+    ) -> Result<DayEvents, AppleEngineError> {
+        check_timezone_offset(timezone_offset_minutes)?;
+        let now = timestamp(now_epoch_ms)?;
+        let date = query
+            .date_iso8601
+            .map(|date| {
+                date.parse::<NaiveDate>()
+                    .map_err(|_| AppleEngineError::InvalidArgument {
+                        message: format!("invalid date: {date}"),
+                    })
+            })
+            .transpose()?;
+        let limit = query.limit as usize;
+        let day = sinus_app::state::day_events_at_offset(
+            &*self.reader()?,
+            &sinus_app::state::DayQuery {
+                date,
+                event_type: query.event_type.map(Into::into),
+                keep: query.keep_uuids,
+                limit,
+            },
+            now,
+            timezone_offset_minutes,
+        )?;
+        Ok(DayEvents {
+            date_iso8601: day.date.to_string(),
+            days_ago: day.days_ago as u32,
+            previous_date_iso8601: day.previous.map(|date| date.to_string()),
+            next_date_iso8601: day.next.map(|date| date.to_string()),
+            events: day.events.into_iter().map(Into::into).collect(),
+            total: day.total as u64,
+            has_more: day.total > limit,
         })
     }
 
@@ -2176,6 +2247,55 @@ mod tests {
             )
             .unwrap();
         assert!(expired.recent_events.is_empty());
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_event_that_left_the_recent_list_can_be_fixed_from_its_day() {
+        let (engine, dir) = temp_engine();
+        let occurred_at = "2026-07-23T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let event = emit_one_event(&engine, occurred_at);
+        let now = (occurred_at + chrono::Duration::days(1)).timestamp_millis();
+        let list = |date: Option<&str>, event_type, keep_uuids, limit| {
+            let query = DayQuery {
+                date_iso8601: date.map(str::to_string),
+                event_type,
+                keep_uuids,
+                limit,
+            };
+            engine.day_events(query, now, 0)
+        };
+        let history = engine.history(2, now, 0).unwrap();
+        assert!(history.recent_events.is_empty());
+        let date = Some(history.days[0].date_iso8601.as_str());
+
+        let today = list(None, None, vec![], 10).unwrap();
+        assert!(today.events.is_empty());
+        assert_eq!(today.previous_date_iso8601.as_deref(), date);
+
+        let day = list(date, None, vec![], 10).unwrap();
+        assert_eq!(day.events[0].uuid, event.uuid);
+        assert_eq!((day.days_ago, day.total, day.has_more), (1, 1, false));
+        let cut = list(date, None, vec![], 0).unwrap();
+        assert_eq!((cut.events.len(), cut.total, cut.has_more), (0, 1, true));
+
+        engine.report_false_positive(event.uuid.clone()).unwrap();
+        let day = list(date, Some(AppleEventType::Cough), vec![], 10).unwrap();
+        assert!(day.events[0].false_positive);
+        engine
+            .recharacterize(event.uuid.clone(), AppleEventType::Sneeze)
+            .unwrap();
+        let coughs = |keep| list(date, Some(AppleEventType::Cough), keep, 10).unwrap();
+        assert!(coughs(vec![]).events.is_empty());
+        let kept = coughs(vec![event.uuid.clone()]);
+        assert!(matches!(kept.events[0].event_type, AppleEventType::Sneeze));
+
+        assert!(matches!(
+            list(Some("yesterday"), None, vec![], 10),
+            Err(AppleEngineError::InvalidArgument { .. })
+        ));
 
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);

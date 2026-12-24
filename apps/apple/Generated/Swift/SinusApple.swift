@@ -682,6 +682,13 @@ public protocol AppleEngineProtocol: AnyObject, Sendable {
     func confirmEvent(eventUuid: String) throws  -> AppleFeedbackResult
 
     /**
+     * One local day's events, for browsing and correcting anything older than
+     * `HistorySnapshot::recent_events`. Uses the same day boundaries as
+     * `history`, so pass the same offset.
+     */
+    func dayEvents(query: DayQuery, nowEpochMs: Int64, timezoneOffsetMinutes: Int32) throws  -> DayEvents
+
+    /**
      * Remove all personalization, positive and negative alike. The detector
      * falls back to the generic decision rules.
      */
@@ -954,6 +961,23 @@ open func confirmEvent(eventUuid: String)throws  -> AppleFeedbackResult  {
     uniffi_sinus_apple_fn_method_appleengine_confirm_event(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(eventUuid),uniffiCallStatus
+    )
+})
+}
+
+    /**
+     * One local day's events, for browsing and correcting anything older than
+     * `HistorySnapshot::recent_events`. Uses the same day boundaries as
+     * `history`, so pass the same offset.
+     */
+open func dayEvents(query: DayQuery, nowEpochMs: Int64, timezoneOffsetMinutes: Int32)throws  -> DayEvents  {
+    return try  FfiConverterTypeDayEvents_lift(try rustCallWithError(FfiConverterTypeAppleEngineError_lift) {
+        uniffiCallStatus in
+    uniffi_sinus_apple_fn_method_appleengine_day_events(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeDayQuery_lower(query),
+        FfiConverterInt64.lower(nowEpochMs),
+        FfiConverterInt32.lower(timezoneOffsetMinutes),uniffiCallStatus
     )
 })
 }
@@ -3037,6 +3061,205 @@ public func FfiConverterTypeDayBucket_lift(_ buf: RustBuffer) throws -> DayBucke
 #endif
 public func FfiConverterTypeDayBucket_lower(_ value: DayBucket) -> RustBuffer {
     return FfiConverterTypeDayBucket.lower(value)
+}
+
+
+/**
+ * One local day's events, newest first. Reported false positives are listed, so
+ * they can be undone; deleted events are not.
+ */
+public struct DayEvents: Equatable, Hashable {
+    public let dateIso8601: String
+    /**
+     * 0 for today, 1 for yesterday.
+     */
+    public let daysAgo: UInt32
+    /**
+     * `None` when nothing was recorded before this day.
+     */
+    public let previousDateIso8601: String?
+    /**
+     * `None` when this is today.
+     */
+    public let nextDateIso8601: String?
+    public let events: [AppleEvent]
+    /**
+     * How many events matched, including any `limit` left out.
+     */
+    public let total: UInt64
+    /**
+     * Whether `limit` left any out.
+     */
+    public let hasMore: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(dateIso8601: String,
+        /**
+         * 0 for today, 1 for yesterday.
+         */daysAgo: UInt32,
+        /**
+         * `None` when nothing was recorded before this day.
+         */previousDateIso8601: String?,
+        /**
+         * `None` when this is today.
+         */nextDateIso8601: String?, events: [AppleEvent],
+        /**
+         * How many events matched, including any `limit` left out.
+         */total: UInt64,
+        /**
+         * Whether `limit` left any out.
+         */hasMore: Bool) {
+        self.dateIso8601 = dateIso8601
+        self.daysAgo = daysAgo
+        self.previousDateIso8601 = previousDateIso8601
+        self.nextDateIso8601 = nextDateIso8601
+        self.events = events
+        self.total = total
+        self.hasMore = hasMore
+    }
+
+
+
+
+}
+
+#if compiler(>=6)
+extension DayEvents: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDayEvents: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DayEvents {
+        return
+            try DayEvents(
+                dateIso8601: FfiConverterString.read(from: &buf),
+                daysAgo: FfiConverterUInt32.read(from: &buf),
+                previousDateIso8601: FfiConverterOptionString.read(from: &buf),
+                nextDateIso8601: FfiConverterOptionString.read(from: &buf),
+                events: FfiConverterSequenceTypeAppleEvent.read(from: &buf),
+                total: FfiConverterUInt64.read(from: &buf),
+                hasMore: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: DayEvents, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.dateIso8601, into: &buf)
+        FfiConverterUInt32.write(value.daysAgo, into: &buf)
+        FfiConverterOptionString.write(value.previousDateIso8601, into: &buf)
+        FfiConverterOptionString.write(value.nextDateIso8601, into: &buf)
+        FfiConverterSequenceTypeAppleEvent.write(value.events, into: &buf)
+        FfiConverterUInt64.write(value.total, into: &buf)
+        FfiConverterBool.write(value.hasMore, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDayEvents_lift(_ buf: RustBuffer) throws -> DayEvents {
+    return try FfiConverterTypeDayEvents.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDayEvents_lower(_ value: DayEvents) -> RustBuffer {
+    return FfiConverterTypeDayEvents.lower(value)
+}
+
+
+/**
+ * Which events of a day `AppleEngine::day_events` lists.
+ */
+public struct DayQuery: Equatable, Hashable {
+    /**
+     * A `DayBucket` or `DayEvents` date; `None` for today.
+     */
+    public let dateIso8601: String?
+    /**
+     * Only events currently labelled as this type; `None` for every type.
+     */
+    public let eventType: AppleEventType?
+    /**
+     * Uuids to list whatever their type, so that an event corrected from a
+     * filtered list stays on it.
+     */
+    public let keepUuids: [String]
+    /**
+     * Most events to return. Raise it to see more of a long day.
+     */
+    public let limit: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * A `DayBucket` or `DayEvents` date; `None` for today.
+         */dateIso8601: String?,
+        /**
+         * Only events currently labelled as this type; `None` for every type.
+         */eventType: AppleEventType?,
+        /**
+         * Uuids to list whatever their type, so that an event corrected from a
+         * filtered list stays on it.
+         */keepUuids: [String],
+        /**
+         * Most events to return. Raise it to see more of a long day.
+         */limit: UInt32) {
+        self.dateIso8601 = dateIso8601
+        self.eventType = eventType
+        self.keepUuids = keepUuids
+        self.limit = limit
+    }
+
+
+
+
+}
+
+#if compiler(>=6)
+extension DayQuery: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeDayQuery: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DayQuery {
+        return
+            try DayQuery(
+                dateIso8601: FfiConverterOptionString.read(from: &buf),
+                eventType: FfiConverterOptionTypeAppleEventType.read(from: &buf),
+                keepUuids: FfiConverterSequenceString.read(from: &buf),
+                limit: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: DayQuery, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.dateIso8601, into: &buf)
+        FfiConverterOptionTypeAppleEventType.write(value.eventType, into: &buf)
+        FfiConverterSequenceString.write(value.keepUuids, into: &buf)
+        FfiConverterUInt32.write(value.limit, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDayQuery_lift(_ buf: RustBuffer) throws -> DayQuery {
+    return try FfiConverterTypeDayQuery.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeDayQuery_lower(_ value: DayQuery) -> RustBuffer {
+    return FfiConverterTypeDayQuery.lower(value)
 }
 
 
@@ -5594,6 +5817,31 @@ fileprivate struct FfiConverterSequenceFloat: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
+    typealias SwiftType = [String]
+
+    public static func write(_ value: [String], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterString.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [String] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [String]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterString.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeAppleEvent: FfiConverterRustBuffer {
     typealias SwiftType = [AppleEvent]
 
@@ -5849,6 +6097,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_sinus_apple_checksum_method_appleengine_confirm_event() != 26917) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_sinus_apple_checksum_method_appleengine_day_events() != 17079) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_sinus_apple_checksum_method_appleengine_delete_all_training() != 39915) {

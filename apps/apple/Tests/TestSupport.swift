@@ -55,6 +55,18 @@ func makeEmptyHistorySnapshot() -> HistorySnapshot {
     )
 }
 
+func makeDayEvents(dateIso8601: String) -> DayEvents {
+    DayEvents(
+        dateIso8601: dateIso8601,
+        daysAgo: 0,
+        previousDateIso8601: "2026-07-22",
+        nextDateIso8601: nil,
+        events: [],
+        total: 0,
+        hasMore: false
+    )
+}
+
 func makeEmptyTrainingSnapshot() -> TrainingSnapshot {
     TrainingSnapshot(classes: [], negativeCount: 0, groups: [])
 }
