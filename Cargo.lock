@@ -4418,6 +4418,7 @@ dependencies = [
  "sinus-app",
  "sinus-core",
  "thiserror 2.0.21",
+ "tiny_http",
  "uniffi",
  "uuid",
 ]

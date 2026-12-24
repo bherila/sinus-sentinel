@@ -1,7 +1,8 @@
 //! Sync engine (SPEC §4.3, §7). Batches pending events (≤500 per request) to the
 //! PHR backend, idempotent via `client_event_uuid`; per-event `accepted` /
 //! `duplicate` mark the row uploaded, `rejected` is surfaced and left pending.
-//! Local tombstones (uploaded-then-deleted) sync as a DELETE batch. Failures use
+//! Local tombstones (uploaded-then-deleted) sync as a DELETE batch. What the user
+//! said about each event syncs as one document per event (`feedback` below). Failures use
 //! exponential backoff (30 s → 30 min cap) with full jitter.
 //!
 //! **Offline-strict is structural, not a flag** (SPEC §4.3, §8): [`SyncEngine`] is
@@ -9,16 +10,20 @@
 //! `None` for [`Mode::OfflineStrict`]. In that mode no engine exists, so there is
 //! no reachable network I/O path at all.
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use chrono::Utc;
 use rand::Rng;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::store::Store;
 use crate::token::TokenStore;
 use crate::types::Event;
+
+mod feedback;
 
 /// Sync behaviour mode (SPEC §4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,7 +262,11 @@ pub struct SyncOutcome {
     pub duplicate: usize,
     pub rejected: usize,
     pub deleted: usize,
-    /// False-positive / correction flags pushed.
+    /// Event-feedback documents the PHR answered with its canonical version.
+    pub feedback_pushed: usize,
+    /// Events whose feedback changed here because another device's stands.
+    pub feedback_pulled: usize,
+    /// False-positive / correction flags pushed through the legacy endpoint.
     pub flagged: usize,
     /// Teach-mode examples pushed up.
     pub enrollments_pushed: usize,
@@ -313,6 +322,14 @@ impl SyncConfig {
             self.server_root(),
             self.patient_id
         )
+    }
+
+    fn feedback_url(&self) -> String {
+        self.endpoint("sinus-event-feedback")
+    }
+
+    fn feedback_batch_url(&self) -> String {
+        self.endpoint("sinus-event-feedback/batch")
     }
 
     fn flag_url(&self) -> String {
@@ -472,7 +489,13 @@ pub struct SyncEngine<T: TokenStore> {
     cfg: SyncConfig,
     client: reqwest::blocking::Client,
     token: T,
+    feedback: Mutex<feedback::EndpointState>,
 }
+
+/// The sync protocol this client speaks. From 2 on, event feedback is sent as
+/// canonical documents, and the PHR refuses enrollments that name an event.
+const SYNC_VERSION_HEADER: &str = "x-sinus-sentinel-sync-version";
+const SYNC_VERSION: &str = "2";
 
 impl<T: TokenStore> SyncEngine<T> {
     /// Construct an engine for `mode`, or `None` for [`Mode::OfflineStrict`] — the
@@ -481,11 +504,21 @@ impl<T: TokenStore> SyncEngine<T> {
         if !mode.allows_network() {
             return None;
         }
+        let headers = HeaderMap::from_iter([(
+            HeaderName::from_static(SYNC_VERSION_HEADER),
+            HeaderValue::from_static(SYNC_VERSION),
+        )]);
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(30))
+            .default_headers(headers)
             .build()
             .ok()?;
-        Some(SyncEngine { cfg, client, token })
+        Some(SyncEngine {
+            cfg,
+            client,
+            token,
+            feedback: Mutex::default(),
+        })
     }
 
     fn bearer(&self) -> Result<String> {
@@ -557,12 +590,12 @@ impl<T: TokenStore> SyncEngine<T> {
     }
 
     /// Push the current state of every locally-changed false-positive /
-    /// correction flag.
+    /// correction flag that no feedback document will deliver.
     fn flush_flags(&self, store: &Store) -> Result<usize> {
         let mut pushed = 0;
 
         loop {
-            let pending = store.pending_flags(self.cfg.batch_size)?;
+            let pending = store.pending_legacy_flags(self.cfg.batch_size)?;
             if pending.is_empty() {
                 break;
             }
@@ -896,8 +929,11 @@ impl<T: TokenStore> SyncEngine<T> {
             outcome.deleted += tombstones.len();
         }
 
-        // Flags run after events so a flag on a just-uploaded event finds it
-        // server-side rather than reporting `not_found`.
+        // Feedback and flags run after events so that one on a just-uploaded event
+        // finds it server-side.
+        let feedback = self.sync_feedback(store)?;
+        outcome.feedback_pushed = feedback.pushed;
+        outcome.feedback_pulled = feedback.pulled;
         outcome.flagged = self.flush_flags(store)?;
 
         outcome.settings_pulled = self.sync_settings(store)?;
@@ -906,7 +942,7 @@ impl<T: TokenStore> SyncEngine<T> {
         let (pushed, pulled) = self.sync_enrollments(store)?;
         outcome.enrollments_pushed = pushed;
         outcome.enrollments_pulled = pulled;
-        outcome.reload_enrollments = pulled > 0;
+        outcome.reload_enrollments = pulled > 0 || self.take_classifier_changed();
 
         Ok(outcome)
     }
@@ -1012,7 +1048,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    fn sample_event(uuid: &str) -> Event {
+    pub(super) fn sample_event(uuid: &str) -> Event {
         Event {
             uuid: uuid.to_string(),
             event_type: EventType::Cough,
@@ -1039,10 +1075,36 @@ mod tests {
 
     /// One captured request.
     #[derive(Debug, Clone)]
-    struct Captured {
-        method: String,
-        path: String,
-        body: String,
+    pub(super) struct Captured {
+        pub(super) method: String,
+        pub(super) path: String,
+        pub(super) body: String,
+        /// Names in lower case.
+        pub(super) headers: std::collections::HashMap<String, String>,
+    }
+
+    pub(super) struct Reply {
+        pub(super) status: u16,
+        pub(super) body: String,
+        pub(super) etag: Option<String>,
+    }
+
+    impl Reply {
+        pub(super) fn ok(body: String) -> Reply {
+            Reply {
+                status: 200,
+                body,
+                etag: None,
+            }
+        }
+
+        pub(super) fn status(status: u16) -> Reply {
+            Reply {
+                status,
+                body: "{}".into(),
+                etag: None,
+            }
+        }
     }
 
     /// A routing mock server.
@@ -1052,8 +1114,8 @@ mod tests {
     /// followed it. Routes are matched by `"METHOD /path"`; anything unmatched
     /// answers 404, which the engine treats as "this PHR predates the feature"
     /// and skips — exactly the behaviour the older-server tests want.
-    struct Mock {
-        url: String,
+    pub(super) struct Mock {
+        pub(super) url: String,
         captured: Arc<Mutex<Vec<Captured>>>,
         shutdown: Arc<AtomicBool>,
         handle: Option<std::thread::JoinHandle<()>>,
@@ -1070,15 +1132,33 @@ mod tests {
             routes: Vec<(&'static str, &'static str)>,
             before_response: impl Fn(&Captured) + Send + 'static,
         ) -> Mock {
+            let routes: std::collections::HashMap<String, String> = routes
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            Mock::serve(move |request| {
+                before_response(request);
+                let key = format!("{} {}", request.method, request.path);
+                match routes.get(&key) {
+                    // The client now checks per-item verdicts, and uuids are
+                    // random, so a canned body cannot name them. This
+                    // sentinel makes the mock accept whatever it was sent.
+                    Some(body) if body == ACCEPT_ALL => {
+                        Reply::ok(accept_all_response(&request.body))
+                    }
+                    Some(body) => Reply::ok(body.clone()),
+                    None => Reply::status(404),
+                }
+            })
+        }
+
+        /// Answer every request with whatever `respond` makes of it.
+        pub(super) fn serve(respond: impl Fn(&Captured) -> Reply + Send + 'static) -> Mock {
             let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
             let url = format!("http://{}", server.server_addr());
             let captured = Arc::new(Mutex::new(Vec::new()));
             let shutdown = Arc::new(AtomicBool::new(false));
 
-            let routes: std::collections::HashMap<String, String> = routes
-                .into_iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect();
             let sink = Arc::clone(&captured);
             let stop = Arc::clone(&shutdown);
 
@@ -1094,34 +1174,29 @@ mod tests {
                     let mut body = String::new();
                     req.as_reader().read_to_string(&mut body).ok();
 
-                    let last_body = body.clone();
+                    let headers = req
+                        .headers()
+                        .iter()
+                        .map(|h| (h.field.to_string().to_lowercase(), h.value.to_string()))
+                        .collect();
                     let request = Captured {
-                        method: method.clone(),
-                        path: path.clone(),
+                        method,
+                        path,
                         body,
+                        headers,
                     };
-                    before_response(&request);
+                    let reply = respond(&request);
                     sink.lock().unwrap().push(request);
 
-                    let key = format!("{method} {path}");
-                    let (code, payload) = match routes.get(&key) {
-                        // The client now checks per-item verdicts, and uuids are
-                        // random, so a canned body cannot name them. This
-                        // sentinel makes the mock accept whatever it was sent.
-                        Some(body) if body == ACCEPT_ALL => (200, accept_all_response(&last_body)),
-                        Some(body) => (200, body.clone()),
-                        None => (404, "{}".to_string()),
+                    let header = |name: &str, value: &str| {
+                        tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
                     };
-
-                    let resp = tiny_http::Response::from_string(payload)
-                        .with_status_code(code)
-                        .with_header(
-                            tiny_http::Header::from_bytes(
-                                &b"Content-Type"[..],
-                                &b"application/json"[..],
-                            )
-                            .unwrap(),
-                        );
+                    let mut resp = tiny_http::Response::from_string(reply.body)
+                        .with_status_code(reply.status)
+                        .with_header(header("Content-Type", "application/json"));
+                    if let Some(etag) = reply.etag {
+                        resp = resp.with_header(header("ETag", &etag));
+                    }
                     req.respond(resp).ok();
                 }
             });
@@ -1134,7 +1209,7 @@ mod tests {
             }
         }
 
-        fn requests(&self) -> Vec<Captured> {
+        pub(super) fn requests(&self) -> Vec<Captured> {
             self.captured.lock().unwrap().clone()
         }
 
@@ -1161,7 +1236,7 @@ mod tests {
 
     /// Echo an `accepted` verdict for every `client_enrollment_uuid` in a
     /// request body.
-    fn accept_all_response(body: &str) -> String {
+    pub(super) fn accept_all_response(body: &str) -> String {
         let uuids: Vec<String> = serde_json::from_str::<serde_json::Value>(body)
             .ok()
             .and_then(|v| v.get("enrollments").cloned())
@@ -1228,7 +1303,7 @@ mod tests {
         );
     }
 
-    fn engine_for(url: String) -> SyncEngine<InMemoryTokenStore> {
+    pub(super) fn engine_for(url: String) -> SyncEngine<InMemoryTokenStore> {
         SyncEngine::for_mode(
             Mode::AutoBatch,
             config(url),

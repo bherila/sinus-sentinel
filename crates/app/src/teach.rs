@@ -559,7 +559,7 @@ mod tests {
     use sinus_core::classify::proto::MIN_POSITIVE_EXAMPLES;
     use sinus_core::classify::takes::{TEACH_DUPLICATE_SIMILARITY, TEACH_MAX_TAKES_PER_CLASS};
     use sinus_core::pipeline::PipelineConfig;
-    use sinus_core::store::RemoteEnrollment;
+    use sinus_core::store::{EventFeedback, EventFeedbackState, RemoteEnrollment};
     use sinus_core::synth;
 
     fn pipeline() -> StreamingPipeline<BandHeuristicEmbedder> {
@@ -1181,33 +1181,59 @@ mod tests {
         assert_eq!(a.pending_enrollment_deletions(100).unwrap().len(), 1);
     }
 
-    /// The same takes must activate the same classes on every device: one that
-    /// pulled them, in any order, knows neither their levels nor the order they
-    /// were recorded in.
+    /// The same examples must activate the same classes on every device. One
+    /// that received them, in any order, knows neither the takes' levels nor the
+    /// order they were made in, and an example may have another embedding size.
     #[test]
-    fn every_device_counts_the_same_takes_alike() {
+    fn every_device_counts_the_same_examples_alike() {
         let recorder = Store::open_in_memory().unwrap();
-        for (degrees, snr) in [
-            (0.0, Some(10.0)),
-            (3.0, Some(30.0)),
-            (8.0, None),
-            (18.0, Some(10.0)),
-            (30.0, Some(22.0)),
-        ] {
-            if let TakeOutcome::NearDuplicate(pending) = take_at(&recorder, degrees, snr) {
-                resolve_duplicate(&recorder, &pending, DuplicateChoice::KeepBoth).unwrap();
-            }
+        for (degrees, snr) in [(0.0, Some(10.0)), (3.0, Some(30.0)), (18.0, None)] {
+            saved(take_at(&recorder, degrees, snr));
         }
-        let rows = recorder.guided_takes(EventType::Hawk).unwrap();
+        let takes = recorder.guided_takes(EventType::Hawk).unwrap();
+        let feedback = [vec![1.0, 0.0], vec![1.0; 7]].map(|embedding| EventFeedback {
+            event_uuid: uuid::Uuid::new_v4().to_string(),
+            original_class: EventType::Hawk,
+            state: EventFeedbackState::Confirmed,
+            target_class: None,
+            embedding_dim: Some(embedding.len()),
+            embedding: Some(embedding),
+            model_version: None,
+            peak_dbfs: None,
+            mean_dbfs: None,
+            noise_floor_dbfs: None,
+            capture_device_id: None,
+            actor_device_id: "other-device".into(),
+            feedback_updated_at: "2026-07-01T09:00:00.000001Z".into(),
+            synced_at: None,
+            server_revision: 1,
+        });
+        recorder.reconcile_feedback(&feedback, None).unwrap();
+
+        // The takes at 0 and 3 degrees are one, whatever their levels; feedback
+        // counts as itself even where it repeats a take.
         let counts = recorder.classifier_enrollment_counts().unwrap();
-        assert_eq!((rows.len(), counts[&EventType::Hawk]), (5, 3));
-        for offset in 0..rows.len() {
-            let puller = Store::open_in_memory().unwrap();
-            for row in rows.iter().cycle().skip(offset).step_by(2).take(rows.len()) {
-                assert!(puller.upsert_remote_enrollment(&remote(row)).unwrap());
+        assert_eq!(counts[&EventType::Hawk], 3);
+        assert!(detects_hawk(&recorder));
+        for start in 0..5 {
+            for step in [1, 2, 3, 4] {
+                let receiver = Store::open_in_memory().unwrap();
+                for arrival in (0..5).map(|i| (start + i * step) % 5) {
+                    match takes.get(arrival) {
+                        Some(row) => {
+                            assert!(receiver.upsert_remote_enrollment(&remote(row)).unwrap())
+                        }
+                        None => {
+                            let document = &feedback[arrival - takes.len()];
+                            receiver
+                                .reconcile_feedback(std::slice::from_ref(document), None)
+                                .unwrap();
+                        }
+                    }
+                }
+                assert_eq!(receiver.classifier_enrollment_counts().unwrap(), counts);
+                assert!(detects_hawk(&receiver));
             }
-            assert_eq!(puller.classifier_enrollment_counts().unwrap(), counts);
-            assert!(detects_hawk(&puller) && detects_hawk(&recorder));
         }
     }
 
