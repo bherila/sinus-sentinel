@@ -85,13 +85,22 @@ struct UploadEvent<'a> {
     mean_dbfs: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     noise_floor_dbfs: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runner_up_class: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runner_up_score: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decision_margin: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    win_source: Option<&'a str>,
     source: &'a str,
     device_id: &'a str,
     model_version: &'a str,
 }
 
-impl<'a> From<&'a Event> for UploadEvent<'a> {
-    fn from(e: &'a Event) -> Self {
+impl<'a> UploadEvent<'a> {
+    fn new(e: &'a Event, with_uncertainty: bool) -> Self {
+        let uncertainty = e.uncertainty.filter(|_| with_uncertainty);
         UploadEvent {
             uuid: &e.uuid,
             event_type: e.event_type.as_str(),
@@ -103,6 +112,18 @@ impl<'a> From<&'a Event> for UploadEvent<'a> {
             peak_dbfs: e.peak_dbfs,
             mean_dbfs: e.mean_dbfs,
             noise_floor_dbfs: e.noise_floor_dbfs,
+            runner_up_class: uncertainty
+                .and_then(|u| u.runner_up)
+                .map(crate::types::RunnerUpClass::as_str),
+            // Clamped to the ranges the server checks: a cosine similarity can
+            // land a hair outside [-1,1].
+            runner_up_score: uncertainty
+                .and_then(|u| u.runner_up_score)
+                .map(|v| v.clamp(-1.0, 1.0)),
+            decision_margin: uncertainty
+                .and_then(|u| u.margin)
+                .map(|v| v.clamp(-2.0, 2.0)),
+            win_source: uncertainty.map(|u| u.win_source.as_str()),
             source: e.source.as_str(),
             device_id: &e.device_id,
             model_version: &e.model_version,
@@ -497,10 +518,8 @@ impl<T: TokenStore> SyncEngine<T> {
     }
 
     /// Upload one batch and return the server's per-event verdicts.
-    fn upload_batch(&self, events: &[Event]) -> Result<Vec<PerEventResult>> {
-        let body = BatchRequest {
-            events: events.iter().map(UploadEvent::from).collect(),
-        };
+    fn upload_batch(&self, events: Vec<UploadEvent>) -> Result<Vec<PerEventResult>> {
+        let body = BatchRequest { events };
         let resp = self
             .client
             .post(self.cfg.batch_url())
@@ -514,6 +533,55 @@ impl<T: TokenStore> SyncEngine<T> {
         }
         let parsed: BatchResponse = resp.json().map_err(|e| Error::Http(e.to_string()))?;
         Ok(parsed.results)
+    }
+
+    /// Upload a batch, never letting decision uncertainty cost an event.
+    ///
+    /// A PHR older than those fields rejects each event that carries them, and a
+    /// rejection counts towards giving up on the event. So an event rejected with
+    /// them is sent again without them, and only that verdict counts. When a
+    /// whole batch needed that, `send_uncertainty` is cleared so the rest of the
+    /// flush does not send everything twice.
+    fn upload_events(
+        &self,
+        events: &[Event],
+        send_uncertainty: &mut bool,
+    ) -> Result<Vec<PerEventResult>> {
+        let mut results = self.upload_batch(
+            events
+                .iter()
+                .map(|e| UploadEvent::new(e, *send_uncertainty))
+                .collect(),
+        )?;
+        if !*send_uncertainty {
+            return Ok(results);
+        }
+        let carried = events.iter().filter(|e| e.uncertainty.is_some()).count();
+        let retry: Vec<&Event> = events
+            .iter()
+            .filter(|e| {
+                e.uncertainty.is_some()
+                    && results
+                        .iter()
+                        .any(|r| r.uuid == e.uuid && matches!(r.status, EventStatus::Rejected))
+            })
+            .collect();
+        if retry.is_empty() {
+            return Ok(results);
+        }
+
+        let retried =
+            self.upload_batch(retry.iter().map(|e| UploadEvent::new(e, false)).collect())?;
+        if retry.len() == carried
+            && retried
+                .iter()
+                .any(|r| !matches!(r.status, EventStatus::Rejected))
+        {
+            *send_uncertainty = false;
+        }
+        results.retain(|r| !retry.iter().any(|e| e.uuid == r.uuid));
+        results.extend(retried);
+        Ok(results)
     }
 
     /// DELETE a batch of tombstoned uuids.
@@ -851,12 +919,13 @@ impl<T: TokenStore> SyncEngine<T> {
     pub fn flush(&self, store: &mut Store) -> Result<SyncOutcome> {
         let mut outcome = SyncOutcome::default();
 
+        let mut send_uncertainty = true;
         loop {
             let batch = store.pending_events(self.cfg.batch_size)?;
             if batch.is_empty() {
                 break;
             }
-            let results = self.upload_batch(&batch)?;
+            let results = self.upload_events(&batch, &mut send_uncertainty)?;
             let mut uploaded = Vec::new();
             let mut rejected = Vec::new();
             for r in results {
@@ -1010,7 +1079,7 @@ fn parse_settings_doc(wire: SettingsDocWire) -> Option<crate::store::SettingsDoc
 mod tests {
     use super::*;
     use crate::token::InMemoryTokenStore;
-    use crate::types::EventType;
+    use crate::types::{DecisionUncertainty, EventType, RunnerUpClass, ScoreSource};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -1100,6 +1169,9 @@ mod tests {
                         // The client now checks per-item verdicts, and uuids are
                         // random, so a canned body cannot name them. This
                         // sentinel makes the mock accept whatever it was sent.
+                        Some(body) if body == PRE_UNCERTAINTY_PHR => {
+                            (200, pre_uncertainty_response(&last_body))
+                        }
                         Some(body) if body == ACCEPT_ALL => (200, accept_all_response(&last_body)),
                         Some(body) => (200, body.clone()),
                         None => (404, "{}".to_string()),
@@ -1172,6 +1244,65 @@ mod tests {
             .map(|u| format!(r#"{{"uuid":"{u}","status":"accepted"}}"#))
             .collect();
         format!(r#"{{"results":[{}]}}"#, results.join(","))
+    }
+
+    /// Route body meaning "answer like a PHR deployed before decision uncertainty
+    /// existed", which rejects any event with a field it does not know.
+    const PRE_UNCERTAINTY_PHR: &str = "__PRE_UNCERTAINTY_PHR__";
+
+    fn pre_uncertainty_response(body: &str) -> String {
+        let request: serde_json::Value = serde_json::from_str(body).unwrap();
+        let results: Vec<_> = request["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| {
+                let known = UNCERTAINTY_FIELDS.iter().all(|f| event.get(f).is_none());
+                // Something else is wrong with this one.
+                let valid = event["client_event_uuid"] != "bad";
+                if known && valid {
+                    serde_json::json!({"uuid": event["client_event_uuid"], "status": "accepted"})
+                } else {
+                    serde_json::json!({
+                        "uuid": event["client_event_uuid"],
+                        "status": "rejected",
+                        "reason": "The event contains unsupported fields.",
+                    })
+                }
+            })
+            .collect();
+        serde_json::json!({ "results": results }).to_string()
+    }
+
+    const UNCERTAINTY_FIELDS: [&str; 4] = [
+        "runner_up_class",
+        "runner_up_score",
+        "decision_margin",
+        "win_source",
+    ];
+
+    fn contested_event(uuid: &str) -> Event {
+        let mut event = sample_event(uuid);
+        event.uncertainty = Some(DecisionUncertainty {
+            win_source: ScoreSource::Prototype,
+            runner_up: Some(RunnerUpClass::Event(EventType::Sniffle)),
+            // As a cosine similarity can be; the PHR's limit is 1.
+            runner_up_score: Some(1.000_1),
+            margin: Some(0.125),
+        });
+        event
+    }
+
+    /// The events of each upload request, in order.
+    fn uploads(mock: &Mock) -> Vec<Vec<serde_json::Value>> {
+        mock.requests()
+            .iter()
+            .filter(|r| r.method == "POST" && r.path == EVENTS_BATCH)
+            .map(|r| {
+                let body: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+                body["events"].as_array().unwrap().clone()
+            })
+            .collect()
     }
 
     const EVENTS_BATCH: &str = "/api/phr/patients/7/respiratory-events/batch";
@@ -1277,6 +1408,94 @@ mod tests {
         let outcome = engine_for(mock.url.clone()).flush(&mut store).unwrap();
         assert_eq!(outcome.rejected, 1);
         assert_eq!(store.pending_events(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn decision_uncertainty_is_uploaded_when_known() {
+        let mut routes = quiet_routes();
+        routes.push((
+            "POST /api/phr/patients/7/respiratory-events/batch",
+            r#"{"results":[{"uuid":"new","status":"accepted"},{"uuid":"legacy","status":"accepted"}]}"#,
+        ));
+        let mock = Mock::start(routes);
+
+        let mut store = Store::open_in_memory().unwrap();
+        store.insert_event(&contested_event("new")).unwrap();
+        store.insert_event(&sample_event("legacy")).unwrap();
+        engine_for(mock.url.clone()).flush(&mut store).unwrap();
+
+        let uploads = uploads(&mock);
+        assert_eq!(uploads.len(), 1);
+        for event in &uploads[0] {
+            if event["client_event_uuid"] == "new" {
+                assert_eq!(event["runner_up_class"], "sniffle");
+                assert_eq!(event["runner_up_score"], 1.0);
+                assert_eq!(event["decision_margin"], 0.125);
+                assert_eq!(event["win_source"], "prototype");
+            } else {
+                for field in UNCERTAINTY_FIELDS {
+                    assert!(
+                        event.get(field).is_none(),
+                        "{field} sent for a legacy event"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A PHR that predates the fields must still get every event, at the cost of
+    /// one extra request per flush.
+    #[test]
+    fn an_older_phr_still_receives_events_without_uncertainty() {
+        let mut routes = quiet_routes();
+        routes.push((
+            "POST /api/phr/patients/7/respiratory-events/batch",
+            PRE_UNCERTAINTY_PHR,
+        ));
+        let mock = Mock::start(routes);
+
+        let mut store = Store::open_in_memory().unwrap();
+        for uuid in ["a", "b", "c"] {
+            store.insert_event(&contested_event(uuid)).unwrap();
+        }
+        let mut cfg = config(mock.url.clone());
+        cfg.batch_size = 2;
+        let engine = SyncEngine::for_mode(
+            Mode::AutoBatch,
+            cfg,
+            InMemoryTokenStore::with_token("secret"),
+        )
+        .unwrap();
+        let outcome = engine.flush(&mut store).unwrap();
+
+        assert_eq!((outcome.accepted, outcome.rejected), (3, 0));
+        assert!(store.pending_events(10).unwrap().is_empty());
+        for uuid in ["a", "b", "c"] {
+            let event = store.get_event(uuid).unwrap().unwrap();
+            assert_eq!(event.reject_count, 0);
+            assert!(event.uncertainty.is_some(), "still known on this device");
+        }
+        let sizes: Vec<usize> = uploads(&mock).iter().map(Vec::len).collect();
+        assert_eq!(sizes, [2, 2, 1], "only the first batch is sent twice");
+    }
+
+    /// An event the PHR rejects for its own sake is still counted as rejected,
+    /// once per flush.
+    #[test]
+    fn an_event_rejected_without_uncertainty_too_counts_once() {
+        let mut routes = quiet_routes();
+        routes.push((
+            "POST /api/phr/patients/7/respiratory-events/batch",
+            PRE_UNCERTAINTY_PHR,
+        ));
+        let mock = Mock::start(routes);
+
+        let mut store = Store::open_in_memory().unwrap();
+        store.insert_event(&contested_event("bad")).unwrap();
+        let outcome = engine_for(mock.url.clone()).flush(&mut store).unwrap();
+
+        assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
+        assert_eq!(store.get_event("bad").unwrap().unwrap().reject_count, 1);
     }
 
     #[test]
