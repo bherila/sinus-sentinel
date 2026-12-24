@@ -175,12 +175,20 @@ pub struct Event {
 /// disabled-by-default loudness ranking learns from it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowLoudness {
-    /// Loudest 50 ms hop in the window, dBFS.
+    /// Loudest 50 ms hop in the window, dBFS. The window ends partway through a
+    /// hop; that shorter piece is measured on its own.
     pub peak_dbfs: f32,
     /// Power-domain mean over the whole window, dBFS.
     pub mean_dbfs: f32,
     /// Adaptive noise floor at the window's start, dBFS.
     pub noise_floor_dbfs: f32,
+}
+
+impl WindowLoudness {
+    /// The window's peak relative to the room, dB.
+    pub fn peak_snr_db(&self) -> f32 {
+        self.peak_dbfs - self.noise_floor_dbfs
+    }
 }
 
 /// `peak - floor`: how far a sound rose above the room, in dB. `None` when
