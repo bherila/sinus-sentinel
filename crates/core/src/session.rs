@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use crate::types::EventType;
+use crate::types::{EventType, WindowLoudness};
 
 /// Sessionizer tuning (SPEC §4.1 ⑤).
 #[derive(Debug, Clone)]
@@ -48,6 +48,12 @@ impl SessionConfig {
     }
 }
 
+/// Mean of `hops` accumulated linear powers, back in dBFS.
+pub(crate) fn power_to_dbfs(power_sum: f64, hops: u32) -> f32 {
+    let mean_power = power_sum / hops as f64;
+    (10.0 * mean_power.max(1e-30).log10()) as f32
+}
+
 /// Loudness measured over one analysis window (SPEC §4.1 ①). Built by the
 /// pipeline from the gate's per-hop RMS and adaptive noise floor.
 ///
@@ -64,8 +70,24 @@ pub struct WindowLevels {
     /// Sum of linear power over `mean_hops` non-overlapping hops.
     pub power_sum: f64,
     pub mean_hops: u32,
+    /// Power-domain mean over every hop of this window, dBFS. Unlike
+    /// `power_sum` this includes the hops shared with the next window, so it
+    /// describes exactly the audio behind this window's embedding — and must
+    /// not be combined across windows.
+    pub window_mean_dbfs: f32,
     /// Adaptive noise floor at the window's start, dBFS.
     pub floor_dbfs: f32,
+}
+
+impl WindowLevels {
+    /// This window's own loudness, for retention beside its embedding.
+    pub fn loudness(&self) -> WindowLoudness {
+        WindowLoudness {
+            peak_dbfs: self.peak_dbfs,
+            mean_dbfs: self.window_mean_dbfs,
+            noise_floor_dbfs: self.floor_dbfs,
+        }
+    }
 }
 
 /// A per-window firing observation fed to the sessionizer.
@@ -105,6 +127,26 @@ pub struct DetectedEvent {
     /// Embedding of the highest-confidence window in the session (empty when the
     /// backbone produced none). Kept locally only — never uploaded.
     pub embedding: Vec<f32>,
+    /// Loudness of the exact window `embedding` came from. The three fields
+    /// above aggregate the whole session and may describe other windows.
+    pub embedding_loudness: Option<WindowLoudness>,
+}
+
+/// What is retained from the highest-confidence window. Always replaced as a
+/// unit, so the embedding and its loudness cannot drift onto different windows.
+#[derive(Debug, Clone)]
+struct BestWindow {
+    embedding: Vec<f32>,
+    loudness: Option<WindowLoudness>,
+}
+
+impl BestWindow {
+    fn of(obs: &WindowObservation) -> Self {
+        BestWindow {
+            embedding: obs.embedding.clone(),
+            loudness: obs.levels.as_ref().map(WindowLevels::loudness),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -114,7 +156,7 @@ struct OpenSession {
     max_conf: f32,
     bursts: i64,
     last_peak_ms: Option<i64>,
-    best_embedding: Vec<f32>,
+    best: BestWindow,
     /// Running loudness. Peak is a max; the mean accumulates linear power over
     /// non-overlapping hops; the floor is captured once, at onset.
     peak_dbfs: Option<f32>,
@@ -139,10 +181,7 @@ impl OpenSession {
 
     /// Power-domain mean converted back to dBFS.
     fn mean_dbfs(&self) -> Option<f32> {
-        (self.mean_hops > 0).then(|| {
-            let mean_power = self.power_sum / self.mean_hops as f64;
-            (10.0 * mean_power.max(1e-30).log10()) as f32
-        })
+        (self.mean_hops > 0).then(|| power_to_dbfs(self.power_sum, self.mean_hops))
     }
 }
 
@@ -181,7 +220,8 @@ impl Sessionizer {
             peak_dbfs: s.peak_dbfs,
             mean_dbfs: s.mean_dbfs(),
             noise_floor_dbfs: s.noise_floor_dbfs,
-            embedding: s.best_embedding,
+            embedding: s.best.embedding,
+            embedding_loudness: s.best.loudness,
         };
         self.cooldown_until
             .insert(et, event.end_ms + self.cfg.cooldown(et));
@@ -238,7 +278,7 @@ impl Sessionizer {
                 session.last_ms = obs.timestamp_ms;
                 if obs.confidence > session.max_conf {
                     session.max_conf = obs.confidence;
-                    session.best_embedding = obs.embedding.clone();
+                    session.best = BestWindow::of(&obs);
                 }
                 Self::record_peak(session, &obs, self.cfg.peak_min_gap_ms);
                 session.absorb_levels(obs.levels);
@@ -250,7 +290,7 @@ impl Sessionizer {
                     max_conf: obs.confidence,
                     bursts: 0,
                     last_peak_ms: None,
-                    best_embedding: obs.embedding.clone(),
+                    best: BestWindow::of(&obs),
                     peak_dbfs: None,
                     power_sum: 0.0,
                     mean_hops: 0,
@@ -369,6 +409,63 @@ mod tests {
         let events = s.flush();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].embedding, vec![0.0, 1.0]);
+    }
+
+    fn levels(peak: f32, mean: f32, floor: f32) -> WindowLevels {
+        WindowLevels {
+            peak_dbfs: peak,
+            power_sum: 10f64.powf(peak as f64 / 10.0),
+            mean_hops: 1,
+            window_mean_dbfs: mean,
+            floor_dbfs: floor,
+        }
+    }
+
+    fn leveled(t: i64, conf: f32, tag: f32, levels: Option<WindowLevels>) -> WindowObservation {
+        let mut o = obs(EventType::Cough, t, conf, false);
+        o.embedding = vec![tag];
+        o.levels = levels;
+        o
+    }
+
+    /// The retained loudness belongs to the winning window even though quieter
+    /// and louder windows surround it; the event-wide fields keep describing
+    /// the whole session.
+    #[test]
+    fn embedding_loudness_comes_from_the_winning_window() {
+        let mut s = Sessionizer::with_defaults();
+        s.observe(leveled(0, 0.4, 1.0, Some(levels(-40.0, -45.0, -60.0))));
+        s.observe(leveled(500, 0.9, 2.0, Some(levels(-20.0, -26.0, -58.0))));
+        // Later, much louder, less confident — and an equal-confidence tie,
+        // which does not displace the first winner's embedding either.
+        s.observe(leveled(1000, 0.5, 3.0, Some(levels(-3.0, -5.0, -50.0))));
+        s.observe(leveled(1500, 0.9, 4.0, Some(levels(-2.0, -4.0, -49.0))));
+        let event = s.flush().remove(0);
+
+        assert_eq!(event.embedding, vec![2.0]);
+        assert_eq!(
+            event.embedding_loudness,
+            Some(WindowLoudness {
+                peak_dbfs: -20.0,
+                mean_dbfs: -26.0,
+                noise_floor_dbfs: -58.0,
+            })
+        );
+        assert_eq!(event.peak_dbfs, Some(-2.0), "session-wide peak");
+        assert_eq!(event.noise_floor_dbfs, Some(-60.0), "onset floor");
+    }
+
+    /// A winner without levels reports none, rather than keeping the levels of
+    /// the window it displaced.
+    #[test]
+    fn a_winning_window_without_levels_retains_none() {
+        let mut s = Sessionizer::with_defaults();
+        s.observe(leveled(0, 0.4, 1.0, Some(levels(-40.0, -45.0, -60.0))));
+        s.observe(leveled(500, 0.9, 2.0, None));
+        let event = s.flush().remove(0);
+        assert_eq!(event.embedding, vec![2.0]);
+        assert_eq!(event.embedding_loudness, None);
+        assert_eq!(event.peak_dbfs, Some(-40.0));
     }
 
     #[test]
