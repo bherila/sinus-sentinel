@@ -1309,7 +1309,7 @@ impl Store {
                 )?;
             }
             // Only an actual legacy projection change is durable work for the
-            // pre-#21 flag endpoint. Confirmation has no legacy representation.
+            // legacy flag endpoint. Confirmation has no legacy representation.
             tx.execute(
                 "UPDATE events
                     SET false_positive_at = NULL, corrected_to = NULL,

@@ -13,9 +13,9 @@ final class HistoryModel {
     var onError: (String?) -> Void = { _ in }
     /// Raised only when a feedback operation actually requires a sync, so the
     /// host can request one without this model knowing `SyncModel` exists.
-    /// Distinct from `eventChanged`/`classifierChanged`: a confirm with no
-    /// embedding, for instance, changes nothing that needs to leave the
-    /// device, so this must not fire for it.
+    /// Distinct from `eventChanged`/`classifierChanged`: undoing feedback that was
+    /// never given, for instance, leaves nothing to send, so this must not fire
+    /// for it.
     var onSyncRequired: () -> Void = {}
 
     private var engine: HistoryEngineProtocol?
