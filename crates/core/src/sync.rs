@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::store::Store;
 use crate::token::TokenStore;
-use crate::types::{Event, Source};
+use crate::types::Event;
 
 /// Sync behaviour mode (SPEC §4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,8 +278,6 @@ pub struct SyncConfig {
     /// PHR patient id the events bind to.
     pub patient_id: i64,
     pub device_id: String,
-    pub source: Source,
-    pub model_version: String,
     /// Max events per request (SPEC: ≤500).
     pub batch_size: usize,
 }
@@ -1027,7 +1025,7 @@ mod tests {
             mean_dbfs: Some(-21.0),
             noise_floor_dbfs: Some(-50.0),
             model_version: "test@0".into(),
-            source: Source::DesktopMac,
+            source: crate::types::Source::DesktopMac,
             device_id: "dev".into(),
             uploaded_at: None,
             deleted: false,
@@ -1202,8 +1200,6 @@ mod tests {
             base_url,
             patient_id: 7,
             device_id: "dev-1".into(),
-            source: Source::DesktopMac,
-            model_version: "test@0".into(),
             batch_size: 500,
         }
     }
