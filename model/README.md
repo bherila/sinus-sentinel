@@ -57,12 +57,66 @@ this app computes the *exact* YAMNet log-mel itself (to keep the CLI/tests and t
 live app on one code path), export the **features-in** variant above, or adapt
 `TensorNames`/pre-processing to whatever your export exposes.
 
-## `head.onnx` (Phase B-full, optional — SPEC §5)
+## `head.json`: the trained head (SPEC §5, Phase B-full)
 
-Not required for v1. When enough organic labeled clips accumulate, a tiny MLP head
-(`1024 → 128 → 7`) can be trained offline and loaded as `model/head.onnx`, bumping
-`model_version`. Until then, custom classes use the zero-training prototype matcher
-(`sinus_core::classify::proto`).
+One linear layer on the 1024-d embedding that tells coughs, throat clears, sniffs,
+sneezes and everything else (`none`) apart. It is committed, and compiled into
+`crates/core`. Reproduce it from `model/yamnet.onnx` (seeded, with pinned data and
+packages; two runs on one machine wrote the same bytes):
+
+```bash
+python -m pip install -r model/requirements-head.txt   # Python 3.11
+python model/train_head.py                             # downloads ~2 GB, ~10 min
+```
+
+If the weights or a constant in `crates/core/src/classify/head.rs` change, raise
+`VERSION` there: it is recorded on every event.
+
+### What it was trained on, and the licences
+
+| Data | Clips | Licence |
+|---|---|---|
+| [FSD50K](https://zenodo.org/records/4060432), `dev` split | 3,000: 70 cough, 28 sneeze, 25 throat clearing, 20 sniff, 2,857 other sounds, among them breathing, sighs, laughter and speech | each clip is CC0; no clip under another licence is used |
+
+FSD50K has no label for sniffs or throat clears, so those come from the uploaders'
+titles; `fsd_class` in the script has the rules. FSD50K as a collection, with the
+labels, is CC BY 4.0: E. Fonseca, X. Favory, J. Pons, F. Font, X. Serra, *FSD50K:
+an Open Dataset of Human-Labeled Sound Events*, IEEE/ACM TASLP 30, 2022. No audio
+is committed. The weights are part of this repository under its MIT licence.
+
+Do not commit weights trained on **VocalSound** (CC BY-SA 4.0) as part of the MIT
+code, nor any trained on **ESC-50** (non-commercial). Both serve for measuring.
+
+### How well it works
+
+Share of clips through the whole Rust pipeline, without → with the head. No
+constant was chosen on these 300 VocalSound speakers or on ESC-50, and the ESC-50
+clips cut from a recording in the training set are left out.
+
+| Clips | n | Right type | Nothing logged | Main wrong type |
+|---|---|---|---|---|
+| VocalSound sniff | 315 | 2% → 65% | 28% → 27% | sneeze 67% → 16% |
+| VocalSound throat clearing | 315 | 0% → 14% | 36% → 42% | cough 60% → 41% |
+| VocalSound cough | 315 | 90% → 86% | 9% → 10% | sneeze 5% → 6% |
+| VocalSound sneeze | 315 | 54% → 52% | 37% → 39% | cough 12% → 7% |
+
+| Should log nothing | n | Clips that log something |
+|---|---|---|
+| VocalSound sigh | 315 | 43% → 25% |
+| VocalSound laughter | 315 | 27% → 21% |
+| ESC-50 breathing | 38 | 21 → 17, most as sniffs instead of sneezes |
+| ESC-50, all but coughs, sneezes and breathing | 1,842 | 38 → 11 |
+| LibriSpeech, two hours of reading | 40 speakers | 5 events → 0 |
+
+The constants (`NONE_BIAS` in the script, those in `head.rs`) were chosen on 274
+*other* VocalSound speakers, on half the uploaders of FSD50K's `eval` split, and on
+LibriSpeech, so the speech row is not independent. VocalSound volunteers perform
+the sounds on request; real ones will be harder. To measure your own clips, sort them into a folder per label:
+
+```bash
+cargo run --release -p sinus-cli --features onnx -- evaluate clips --model model/yamnet.onnx
+cargo run --release -p sinus-cli --features onnx -- evaluate clips --model model/yamnet.onnx --no-head
+```
 
 ## `labels.json`
 
