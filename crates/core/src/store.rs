@@ -16,7 +16,10 @@ use crate::classify::takes::{
 };
 use crate::error::{Error, Result};
 use crate::session::DetectedEvent;
-use crate::types::{peak_snr_db, Event, EventType, Source, WindowLoudness};
+use crate::types::{
+    peak_snr_db, DecisionUncertainty, Event, EventType, RunnerUpClass, ScoreSource, Source,
+    WindowLoudness,
+};
 
 mod feedback;
 
@@ -738,6 +741,16 @@ impl Store {
                  AFTER DELETE ON events
                  BEGIN DELETE FROM event_feedback WHERE event_uuid = OLD.uuid; END;",
             ),
+            (
+                // How contested each decision was, from the window that supplied
+                // its confidence. `win_source` is set whenever the rest was
+                // measured, so NULL there marks an event from before this.
+                14,
+                "ALTER TABLE events ADD COLUMN runner_up_class TEXT NULL;
+                 ALTER TABLE events ADD COLUMN runner_up_score REAL NULL;
+                 ALTER TABLE events ADD COLUMN decision_margin REAL NULL;
+                 ALTER TABLE events ADD COLUMN win_source TEXT NULL;",
+            ),
         ];
 
         // The three worker threads each open their own Store at startup, so on
@@ -790,8 +803,9 @@ impl Store {
             "INSERT OR IGNORE INTO events
                 (uuid, event_type, occurred_at, tz_offset_min, duration_ms, confidence,
                  burst_count, model_version, source, device_id, uploaded_at, deleted,
-                 peak_dbfs, mean_dbfs, noise_floor_dbfs)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                 peak_dbfs, mean_dbfs, noise_floor_dbfs,
+                 runner_up_class, runner_up_score, decision_margin, win_source)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
             params![
                 e.uuid,
                 e.event_type.as_str(),
@@ -808,6 +822,12 @@ impl Store {
                 e.peak_dbfs,
                 e.mean_dbfs,
                 e.noise_floor_dbfs,
+                e.uncertainty
+                    .and_then(|u| u.runner_up)
+                    .map(RunnerUpClass::as_str),
+                e.uncertainty.and_then(|u| u.runner_up_score),
+                e.uncertainty.and_then(|u| u.margin),
+                e.uncertainty.map(|u| u.win_source.as_str()),
             ],
         )?;
         Ok(())
@@ -828,6 +848,17 @@ impl Store {
         let false_positive: Option<String> = row.get("false_positive_at")?;
         let corrected_to: Option<String> = row.get("corrected_to")?;
         let corrected: Option<String> = row.get("corrected_at")?;
+        let win_source: Option<String> = row.get("win_source")?;
+        let runner_up: Option<String> = row.get("runner_up_class")?;
+        let uncertainty = match win_source.as_deref().and_then(ScoreSource::parse) {
+            Some(win_source) => Some(DecisionUncertainty {
+                win_source,
+                runner_up: runner_up.as_deref().and_then(RunnerUpClass::parse),
+                runner_up_score: row.get("runner_up_score")?,
+                margin: row.get("decision_margin")?,
+            }),
+            None => None,
+        };
 
         let Some(event_type) = EventType::parse(&etype) else {
             eprintln!("store: skipping event {uuid}: unknown event_type {etype:?}");
@@ -849,6 +880,7 @@ impl Store {
             peak_dbfs: row.get("peak_dbfs")?,
             mean_dbfs: row.get("mean_dbfs")?,
             noise_floor_dbfs: row.get("noise_floor_dbfs")?,
+            uncertainty,
             model_version: row.get("model_version")?,
             source: parse_source(&src),
             device_id: row.get("device_id")?,
@@ -1512,7 +1544,36 @@ impl Store {
         to: DateTime<Utc>,
         limit: usize,
     ) -> Result<Vec<EventWithSyncStatus>> {
-        let mut stmt = self.conn.prepare(
+        self.events_with_sync_status(from, to, "1", limit as i64)
+    }
+
+    /// Live events that carry decision uncertainty and that the user has not
+    /// given feedback on, newest first — the candidates for "Needs Review".
+    /// An undone report, correction or confirmation counts as no feedback.
+    pub fn unreviewed_events_with_uncertainty(
+        &self,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<EventWithSyncStatus>> {
+        self.events_with_sync_status(
+            from,
+            to,
+            "events.win_source IS NOT NULL
+             AND events.false_positive_at IS NULL
+             AND events.corrected_to IS NULL
+             AND COALESCE(event_feedback.state, 'none') = 'none'",
+            -1, // no limit
+        )
+    }
+
+    fn events_with_sync_status(
+        &self,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        condition: &'static str,
+        limit: i64,
+    ) -> Result<Vec<EventWithSyncStatus>> {
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT events.*,
                     events.uploaded_at IS NOT NULL
                     AND (
@@ -1529,22 +1590,20 @@ impl Store {
              FROM events
              LEFT JOIN event_feedback ON event_feedback.event_uuid = events.uuid
              WHERE events.occurred_at >= ?1 AND events.occurred_at < ?2 AND events.deleted = 0
+               AND ({condition})
              ORDER BY events.occurred_at DESC
-             LIMIT ?3",
-        )?;
-        let rows = stmt.query_map(
-            params![from.to_rfc3339(), to.to_rfc3339(), limit as i64],
-            |row| {
-                let Some(event) = Self::row_to_event(row)? else {
-                    return Ok(None);
-                };
-                Ok(Some(EventWithSyncStatus {
-                    event,
-                    synced: row.get::<_, i64>("sync_current")? != 0,
-                    confirmed: row.get::<_, i64>("confirmed")? != 0,
-                }))
-            },
-        )?;
+             LIMIT ?3"
+        ))?;
+        let rows = stmt.query_map(params![from.to_rfc3339(), to.to_rfc3339(), limit], |row| {
+            let Some(event) = Self::row_to_event(row)? else {
+                return Ok(None);
+            };
+            Ok(Some(EventWithSyncStatus {
+                event,
+                synced: row.get::<_, i64>("sync_current")? != 0,
+                confirmed: row.get::<_, i64>("confirmed")? != 0,
+            }))
+        })?;
         Ok(rows
             .collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
@@ -2612,6 +2671,12 @@ mod tests {
             peak_dbfs: Some(-12.0),
             mean_dbfs: Some(-24.0),
             noise_floor_dbfs: Some(-55.0),
+            uncertainty: Some(DecisionUncertainty {
+                win_source: ScoreSource::Native,
+                runner_up: Some(RunnerUpClass::Event(EventType::Cough)),
+                runner_up_score: Some(0.5),
+                margin: Some(0.2),
+            }),
             model_version: "band-heuristic@0".to_string(),
             source: Source::DesktopMac,
             device_id: "dev-1".to_string(),
@@ -2640,6 +2705,13 @@ mod tests {
     /// newest-first, so a new migration needs only its own entry at the top.
     fn rewind_schema_to(store: &Store, version: i64) {
         let undo: &[(i64, &str)] = &[
+            (
+                14,
+                "ALTER TABLE events DROP COLUMN runner_up_class;
+                 ALTER TABLE events DROP COLUMN runner_up_score;
+                 ALTER TABLE events DROP COLUMN decision_margin;
+                 ALTER TABLE events DROP COLUMN win_source;",
+            ),
             (
                 13,
                 "DROP TRIGGER event_feedback_goes_with_its_event;
@@ -3264,6 +3336,9 @@ mod tests {
             assert_eq!(physical.len(), 1, "only the live guided take survives");
             assert!(physical[0].source_event_uuid.is_none());
             assert_eq!(store.pending_enrollments(10).unwrap().len(), 1);
+            // The event itself predates uncertainty metadata, and says so.
+            let legacy = store.get_event("legacy-event").unwrap().unwrap();
+            assert_eq!(legacy.uncertainty, None);
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -3770,6 +3845,34 @@ mod tests {
         quiet.noise_floor_dbfs = None;
         store.insert_event(&quiet).unwrap();
         assert_eq!(store.get_event("legacy").unwrap().unwrap().peak_dbfs, None);
+    }
+
+    #[test]
+    fn decision_uncertainty_round_trips() {
+        let store = Store::open_in_memory().unwrap();
+        let cases = [
+            sample_event("x").uncertainty,
+            Some(DecisionUncertainty {
+                win_source: ScoreSource::Prototype,
+                runner_up: Some(RunnerUpClass::Speech),
+                runner_up_score: Some(0.25),
+                margin: None,
+            }),
+            Some(DecisionUncertainty {
+                win_source: ScoreSource::Native,
+                runner_up: None,
+                runner_up_score: None,
+                margin: None,
+            }),
+            None,
+        ];
+        for (i, uncertainty) in cases.into_iter().enumerate() {
+            let mut event = sample_event(&format!("event-{i}"));
+            event.uncertainty = uncertainty;
+            store.insert_event(&event).unwrap();
+            let got = store.get_event(&event.uuid).unwrap().unwrap();
+            assert_eq!(got.uncertainty, uncertainty);
+        }
     }
 
     /// Deletes are soft so they can be propagated to the PHR, and a pull must

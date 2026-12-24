@@ -26,6 +26,7 @@ use crate::classify::loudness::{
 };
 use crate::classify::native::AudiosetMap;
 use crate::classify::proto::PrototypeMatcher;
+use crate::classify::uncertainty;
 use crate::error::Result;
 use crate::gate::{Gate, GateDiagnostics, GateEdge, GateStartupMode};
 use crate::mel::{
@@ -35,7 +36,7 @@ use crate::mel::{
 use crate::session::{
     power_to_dbfs, DetectedEvent, SessionConfig, Sessionizer, WindowLevels, WindowObservation,
 };
-use crate::types::{Event, EventType, Source};
+use crate::types::{Event, EventType, ScoreSource, Source};
 
 /// Pipeline tuning — the per-stage configs (SPEC §4.1).
 #[derive(Debug, Clone, Default)]
@@ -593,12 +594,24 @@ impl<E: Embedder> Pipeline<E> {
                 sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
 
                 if let Some(h) = hit {
+                    // Measured once the decision is final. A merged score can only
+                    // win as `native_hit` on its native part: the same class's
+                    // similarity would have passed the same guards above.
+                    let (win_source, taught) = match (&personalized_hit, &self.proto) {
+                        (Some(_), Some(m)) => (
+                            ScoreSource::Prototype,
+                            m.active_similarities(&features.embedding),
+                        ),
+                        _ => (ScoreSource::Native, Vec::new()),
+                    };
+                    let uncertainty = uncertainty::assess(&h, win_source, &native, &taught);
                     for ev in st.sessionizer.observe(WindowObservation {
                         event_type: h.event_type,
                         confidence: h.confidence,
                         timestamp_ms: time_ms,
                         energy_peak,
                         levels,
+                        uncertainty: Some(uncertainty),
                         embedding: features.embedding.clone(),
                     }) {
                         out.events.push(ev);
@@ -686,6 +699,7 @@ impl<E: Embedder> Pipeline<E> {
             peak_dbfs: d.peak_dbfs,
             mean_dbfs: d.mean_dbfs,
             noise_floor_dbfs: d.noise_floor_dbfs,
+            uncertainty: d.uncertainty,
             model_version: ctx.model_version.clone(),
             source: ctx.source,
             device_id: ctx.device_id.clone(),
@@ -814,6 +828,7 @@ mod tests {
     use crate::classify::native::AudiosetMap;
     use crate::classify::proto::{Enrollment, PrototypeMatcher};
     use crate::synth;
+    use crate::types::{DecisionUncertainty, RunnerUpClass};
 
     /// Silence in → gate stays shut → no windows analyzed, no events.
     #[test]
@@ -928,6 +943,116 @@ mod tests {
             .events
             .iter()
             .all(|event| event.event_type == EventType::NoseBlow));
+        // One taught class has no rival on its own scale, so the event names what
+        // YAMNet heard instead and claims no margin over it.
+        assert_eq!(
+            result.events[0].uncertainty,
+            Some(DecisionUncertainty {
+                win_source: ScoreSource::Prototype,
+                runner_up: Some(RunnerUpClass::Event(EventType::Sneeze)),
+                runner_up_score: Some(0.99),
+                margin: None,
+            })
+        );
+    }
+
+    /// A native win records its margin over the next YAMNet class, all the way to
+    /// the persistable event.
+    #[test]
+    fn native_event_records_its_runner_up() {
+        let mut native_scores = vec![0.0; crate::classify::embed::AUDIOSET_CLASSES];
+        native_scores[AudiosetMap::default().cough] = 0.5;
+        native_scores[AudiosetMap::default().sniff] = 0.4375;
+        let embedder = MockEmbedder {
+            features: WindowFeatures {
+                audioset_scores: Some(native_scores),
+                embedding: Vec::new(),
+                energy_peak: true,
+            },
+            version: "test".to_string(),
+        };
+        let pipeline = Pipeline::new(PipelineConfig::default(), embedder);
+        let result = pipeline
+            .process(&synth::sine(16_000 * 2, 16_000, 500.0, 0.8))
+            .unwrap();
+        let expected = Some(DecisionUncertainty {
+            win_source: ScoreSource::Native,
+            runner_up: Some(RunnerUpClass::Event(EventType::Sniffle)),
+            runner_up_score: Some(0.4375),
+            margin: Some(0.0625),
+        });
+        assert_eq!(result.events[0].uncertainty, expected);
+        let context = EventContext {
+            base_time: chrono::Utc::now(),
+            tz_offset_min: 0,
+            source: Source::DesktopMac,
+            device_id: "dev".to_string(),
+            model_version: "test".to_string(),
+        };
+        let event = pipeline.to_event(&result.events[0], &context);
+        assert_eq!(event.uncertainty, expected);
+    }
+
+    /// When loudness ranking changes the winner, the margin belongs to the class
+    /// that fired, so the higher-scoring one it displaced leaves it negative.
+    #[test]
+    fn uncertainty_describes_the_winner_after_loudness_ranking() {
+        use crate::classify::loudness::LoudnessSample;
+        let mut native_scores = vec![0.0; crate::classify::embed::AUDIOSET_CLASSES];
+        native_scores[AudiosetMap::default().cough] = 0.52;
+        native_scores[AudiosetMap::default().sneeze] = 0.5;
+        let embedder = MockEmbedder {
+            features: WindowFeatures {
+                audioset_scores: Some(native_scores),
+                embedding: vec![1.0, 0.0],
+                energy_peak: true,
+            },
+            version: "test".to_string(),
+        };
+        let signal = synth::sine(16_000 * 2, 16_000, 500.0, 0.8);
+        let fired = |loudness_profiles, enabled| {
+            let mut config = PipelineConfig::default();
+            config.loudness.enabled = enabled;
+            let matcher = PrototypeMatcher::from_enrollments(&[], 0.65, 0.05)
+                .with_loudness_profiles(loudness_profiles);
+            Pipeline::new(config, embedder.clone())
+                .with_prototypes(matcher)
+                .process(&signal)
+                .unwrap()
+                .events
+        };
+
+        let plain = fired(LoudnessProfiles::default(), false);
+        assert_eq!(plain[0].event_type, EventType::Cough);
+        let heard = plain[0].embedding_loudness.unwrap();
+        let snr = heard.peak_dbfs - heard.noise_floor_dbfs;
+
+        // The user's sneezes are as loud as this sound; their coughs are not.
+        let samples: Vec<LoudnessSample> =
+            [(EventType::Sneeze, snr), (EventType::Cough, snr - 40.0)]
+                .into_iter()
+                .flat_map(|(class, db)| {
+                    (0..3).map(move |_| LoudnessSample {
+                        class,
+                        peak_snr_db: Some(db),
+                        capture_device_id: Some("here".to_string()),
+                    })
+                })
+                .collect();
+        let ranked = fired(LoudnessProfiles::from_samples(&samples, "here"), true);
+        let sneeze = ranked
+            .iter()
+            .find(|event| event.event_type == EventType::Sneeze)
+            .expect("loudness prefers the sneeze");
+        assert_eq!(
+            sneeze.uncertainty,
+            Some(DecisionUncertainty {
+                win_source: ScoreSource::Native,
+                runner_up: Some(RunnerUpClass::Event(EventType::Cough)),
+                runner_up_score: Some(0.52),
+                margin: Some(0.5 - 0.52),
+            })
+        );
     }
 
     #[test]
@@ -1251,6 +1376,7 @@ mod tests {
                     timestamp_ms: window.time_ms,
                     energy_peak: window.energy_peak,
                     levels: None,
+                    uncertainty: None,
                     embedding: pipeline.embed_patch(patch, window.energy_peak).unwrap(),
                 }));
             }

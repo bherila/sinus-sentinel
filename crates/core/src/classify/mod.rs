@@ -9,6 +9,7 @@
 //!   speech guard).
 //! - [`loudness`]: disabled-by-default ranking of the candidates [`decision`]
 //!   already admitted, by how loud they are over the room.
+//! - [`uncertainty`]: how contested a firing decision was, for later review.
 
 pub mod decision;
 pub mod embed;
@@ -16,6 +17,7 @@ pub mod loudness;
 pub mod native;
 pub mod proto;
 pub mod takes;
+pub mod uncertainty;
 
 #[cfg(feature = "onnx")]
 pub mod yamnet;

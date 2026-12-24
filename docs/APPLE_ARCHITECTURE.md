@@ -8,7 +8,8 @@ lifecycle APIs. Rust remains the shared source of truth for:
 - energy gate, log-mel frontend, decision rules, and sessionization;
 - event persistence and settings;
 - personalized prototype matching;
-- history buckets and congestion scoring.
+- history buckets and congestion scoring;
+- which events need review, in what order and why.
 
 SwiftUI is the client on macOS and iPhone. **egui is the Windows client.** The
 tray app still builds and runs on macOS and is still the binary the releases

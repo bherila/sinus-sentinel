@@ -152,6 +152,10 @@ CREATE TABLE events (
   peak_dbfs        REAL NULL,           -- loudest 50 ms hop in the event
   mean_dbfs        REAL NULL,           -- power-domain mean across the event
   noise_floor_dbfs REAL NULL,           -- adaptive floor at onset; peak - floor = loudness vs the room
+  runner_up_class  TEXT NULL,           -- strongest alternative: an event class, speech or breathing
+  runner_up_score  REAL NULL,
+  decision_margin  REAL NULL,           -- confidence - runner_up_score, when both are on one scale
+  win_source       TEXT NULL,           -- native | prototype; NULL = recorded before this existed
   model_version TEXT NOT NULL,
   source        TEXT NOT NULL,          -- desktop-mac | desktop-win | mobile-ios | mobile-android
   device_id     TEXT NOT NULL,          -- stable per-install UUID
@@ -194,6 +198,22 @@ read them: the disabled loudness ranking (§4.1 ④), and only rows whose
 `capture_device_id` is this device; and the question asked before a
 near-duplicate take is saved (§5), which uses `peak_snr_db`.
 
+**Decision uncertainty.** `runner_up_class`, `runner_up_score`, `decision_margin`
+and `win_source` say how contested the decision was in the window that supplied
+`confidence`. They are measured after stage ④ decides and never feed back into
+it. YAMNet scores and similarities to taught examples are different scales, so
+the runner-up is looked for on the scale the winner won on:
+
+- *Native win*: the highest other YAMNet score among the four native classes,
+  speech and breathing.
+- *Prototype win*: the nearest other taught class with enough examples to fire.
+  If there is none, the highest YAMNet score names the runner-up, but there is no
+  margin.
+
+Rivals are compared before stage ④'s guards, so the margin is negative when a
+guard held back a class that scored higher, or loudness ranking (if enabled)
+preferred the winner over one.
+
 **False positive vs. correction.** A false positive is a misdetection: retained
 (a health record should keep the fact that the classifier erred) but excluded
 from every count, chart and score. A correction is a real event under the wrong
@@ -225,7 +245,7 @@ flush (§7).
 | **Offline-first** | Same queue, but flush only on explicit "Sync now" or on a schedule (e.g. hourly) — for flaky/metered connections. |
 | **Offline-strict** | **Never uploads.** No network I/O at all (feature-flagged out at the sync layer, not just a toggle). History lives entirely in the in-app UX. Switching back to a syncing mode prompts: "Upload 1,214 stored events? [Upload all] [Upload from today] [Keep local]". |
 
-Batches are ≤500 events per request, idempotent via `uuid`; server replies per-event `accepted | duplicate | rejected` so a half-applied batch just re-sends (duplicates no-op). Locally `deleted` events sync as a small `DELETE` batch (same idempotency) and are purged once the server confirms it. That includes events with no confirmed upload: one deleted while its batch was in flight, or whose response was lost, may exist server-side all the same, and a `DELETE` for an unknown uuid is a no-op.
+Batches are ≤500 events per request, idempotent via `uuid`; server replies per-event `accepted | duplicate | rejected` so a half-applied batch just re-sends (duplicates no-op). Locally `deleted` events sync as a small `DELETE` batch (same idempotency) and are purged once the server confirms it. That includes events with no confirmed upload: one deleted while its batch was in flight, or whose response was lost, may exist server-side all the same, and a `DELETE` for an unknown uuid is a no-op. A PHR that predates the decision-uncertainty fields rejects events carrying them as having unsupported fields; those are sent once more without them, and only that answer counts as a rejection.
 
 ---
 
@@ -271,6 +291,12 @@ The user **records their own examples** and the app recognizes those sounds late
 - **Today**: timeline strip (dots colored by type, hover = time/confidence/duration), counts by type.
 - **Trends**: 7/30-day stacked bars by type + congestion-score line; monitored-hours overlay so a quiet *unmonitored* day isn't a "good" day.
 - **Event list**: filter by type/date; per-event ✕ false-positive (feeds Phase B, tombstones).
+- **Needs review**: a filter over the past week's events that carry decision uncertainty and have no feedback yet, most uncertain first, at most 50. The rules live in `crates/app/src/review.rs`:
+  1. margin under 0.10, smallest first;
+  2. then confidence under 0.40 (native) or 0.72 (prototype), furthest below first;
+  3. then a commonly confused pair — cough/sniffle, sneeze/nose blow, hawk/throat clearing, hawk/speech, snort-suck/breathing — with a margin under 0.25 or, without a margin, a runner-up YAMNet scored at least 0.25.
+
+  Confirming, reporting or correcting an event takes it off the list; undoing that puts it back.
 - **Export**: CSV / JSON of any date range — works in offline-strict mode (the escape hatch if the user never wants the network path at all).
 
 ---
@@ -289,7 +315,8 @@ The user **records their own examples** and the app recognizes those sounds late
 POST   /api/phr/patients/{patient}/respiratory-events/batch
        { events: [ {client_event_uuid, event_type, occurred_at, tz_offset_min,
          duration_ms, confidence, burst_count, peak_dbfs?, mean_dbfs?,
-         noise_floor_dbfs?, source, device_id, model_version}, ≤500 ] }
+         noise_floor_dbfs?, runner_up_class?, runner_up_score?,
+         decision_margin?, win_source?, source, device_id, model_version}, ≤500 ] }
   →    { results: [ {uuid, status: accepted|duplicate|rejected, reason?} ] }
 
 DELETE /api/phr/patients/{patient}/respiratory-events/batch   { uuids: [ ..., ≤500 ] }
@@ -345,7 +372,7 @@ feedback works on the device alone, flags use `flag-batch`, and the client asks 
 every six hours and at each launch.
 
 ### Table `phr_respiratory_events`
-Mirrors the client store: `id`, `phr_patient_id` FK, `client_event_uuid` (unique per patient — the idempotency key), `event_type` (string, validated against the taxonomy), `occurred_at` datetime + `tz_offset_min`, `duration_ms`, `confidence`, `burst_count`, `peak_dbfs`/`mean_dbfs`/`noise_floor_dbfs`, `source`, `device_id`, `model_version`, `false_positive_at`, `corrected_to_event_type`, `corrected_at`, timestamps. Model uses `SerializesDatesAsLocal`, `BelongsTo` PhrPatient, follows existing `Phr*` conventions; patient authorization mirrors the other PHR controllers (owner/access grants).
+Mirrors the client store: `id`, `phr_patient_id` FK, `client_event_uuid` (unique per patient — the idempotency key), `event_type` (string, validated against the taxonomy), `occurred_at` datetime + `tz_offset_min`, `duration_ms`, `confidence`, `burst_count`, `peak_dbfs`/`mean_dbfs`/`noise_floor_dbfs`, `runner_up_class`/`runner_up_score`/`decision_margin`/`win_source`, `source`, `device_id`, `model_version`, `false_positive_at`, `corrected_to_event_type`, `corrected_at`, timestamps. Model uses `SerializesDatesAsLocal`, `BelongsTo` PhrPatient, follows existing `Phr*` conventions; patient authorization mirrors the other PHR controllers (owner/access grants).
 
 ### Tables `phr_sinus_settings`, `phr_sinus_enrollments`
 `phr_sinus_settings`: one row per patient — a JSON `settings` document plus the client's `settings_updated_at` (the last-write-wins comparand, rejected if more than 5 minutes in the future) and the server's own `received_at`. Only detection-shaping keys sync (`sensitivity`, `quiet_start`, `quiet_end`); `server_url`, `patient_id`, `device_id`, `model_path` and `mode` are device-local — sync mode is per-machine network policy, and pulling `offline-strict` onto a second machine would silently disable its sync.
