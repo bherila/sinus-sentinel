@@ -165,6 +165,7 @@ fn compare(a: &ReviewItem, b: &ReviewItem) -> Ordering {
 mod tests {
     use super::*;
     use crate::flag;
+    use sinus_core::store::{EventFeedback, EventFeedbackState};
     use sinus_core::types::Source;
 
     const SNIFFLE: RunnerUpClass = RunnerUpClass::Event(EventType::Sniffle);
@@ -361,6 +362,43 @@ mod tests {
             flag::clear_flag(&store, "e").unwrap();
             assert_eq!(uuids(&store), ["e"]);
         }
+    }
+
+    /// Feedback given on another device counts too, and feedback about an event
+    /// only another device recorded does not bring that event here.
+    #[test]
+    fn synced_feedback_takes_an_event_off_the_list_and_adds_none() {
+        let store = store_with(&[
+            native("e", EventType::Cough, SNIFFLE, 0.5, 0.05),
+            native("other", EventType::Cough, SNIFFLE, 0.5, 0.06),
+        ]);
+        let document = |uuid: &str, state| EventFeedback {
+            event_uuid: uuid.to_string(),
+            original_class: EventType::Cough,
+            state,
+            target_class: None,
+            embedding: None,
+            embedding_dim: None,
+            model_version: None,
+            peak_dbfs: None,
+            mean_dbfs: None,
+            noise_floor_dbfs: None,
+            capture_device_id: None,
+            actor_device_id: "elsewhere".to_string(),
+            feedback_updated_at: "2026-01-02T03:04:05.000000Z".to_string(),
+            synced_at: Some("2026-01-02T03:04:06.000000Z".to_string()),
+            server_revision: 1,
+        };
+        store
+            .reconcile_feedback(
+                &[
+                    document("e", EventFeedbackState::Confirmed),
+                    document("foreign", EventFeedbackState::None),
+                ],
+                None,
+            )
+            .unwrap();
+        assert_eq!(uuids(&store), ["other"]);
     }
 
     #[test]
