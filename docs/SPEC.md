@@ -1,7 +1,7 @@
 # Sinus Sentinel — Acoustic Sinus-Event Monitor (Spec v0.3)
 
 **Status:** Draft for review · **Date:** 2026-07-13
-**Scope:** Cross-platform menubar/tray desktop app (macOS + Windows) that passively detects sinus-related sounds via microphone, classifies them **entirely on-device**, and logs structured events to the owner's PHR system (`2025-website` Laravel backend). Stretch: a mobile companion built from the same core.
+**Scope:** Cross-platform menubar/tray desktop app (macOS + Windows) that passively detects sinus-related sounds via microphone, classifies them **entirely on-device**, and logs structured events to the owner's PHR system (the `bherila/phr` Laravel backend). Stretch: a mobile companion built from the same core.
 
 > **v0.2:** desktop UI switched from Tauri 2 webview to **pure-Rust egui** (single process, no webview) after resource-usage review; Tauri 2 demoted to one of three candidate *mobile* shells (§10). Core crate unchanged.
 > **v0.3:** custom-class recognition restructured around **user enrollment ("teach mode") + few-shot prototype matching** (§5 Phase B-lite) — record your own sniffs/hawks/blows and recognize them by embedding similarity, no training loop; the fine-tuned MLP head becomes an optional later upgrade (Phase B-full).
@@ -188,7 +188,7 @@ flag and would leave the PHR marked forever.
 | **Offline-first** | Same queue, but flush only on explicit "Sync now" or on a schedule (e.g. hourly) — for flaky/metered connections. |
 | **Offline-strict** | **Never uploads.** No network I/O at all (feature-flagged out at the sync layer, not just a toggle). History lives entirely in the in-app UX. Switching back to a syncing mode prompts: "Upload 1,214 stored events? [Upload all] [Upload from today] [Keep local]". |
 
-Batches are ≤500 events per request, idempotent via `uuid`; server replies per-event `accepted | duplicate | rejected` so a half-applied batch just re-sends (duplicates no-op). Local `deleted` tombstones for already-uploaded events sync as a small `DELETE` batch (same idempotency).
+Batches are ≤500 events per request, idempotent via `uuid`; server replies per-event `accepted | duplicate | rejected` so a half-applied batch just re-sends (duplicates no-op). Locally `deleted` events sync as a small `DELETE` batch (same idempotency) and are purged once the server confirms it. That includes events with no confirmed upload: one deleted while its batch was in flight, or whose response was lost, may exist server-side all the same, and a `DELETE` for an unknown uuid is a no-op.
 
 ---
 
@@ -225,7 +225,7 @@ The user **records their own examples** and the app recognizes those sounds late
 ### Settings window (egui, created on demand — renderer torn down on close)
 - PHR connection: server URL + API token (§7), patient binding, "Test connection".
 - Input device picker + live level meter + "test detection" (make a sniff, see it classify).
-- **Teach mode** (§5 Phase B-lite): guided enrollment of your own sniffs/hawks/blows (+ negatives like your keyboard); shows per-class example counts and lets you audition/delete individual examples.
+- **Teach mode** (§5 Phase B-lite): guided enrollment of your own sniffs/hawks/blows (+ negatives like your keyboard); shows per-class example counts and lets you audition/delete individual examples. A class with enough takes to fire reads "ready" once most of its scored takes are good (similar to its earlier takes, distinct from other classes), otherwise "active"; this is guidance only and does not affect matching.
 - Sensitivity slider; per-class enable/disable; quiet hours; auto-pause-on-call toggle.
 - Privacy panel: exactly what is stored/sent (event metadata only — show a sample JSON), clip-retention opt-in for labeling, "wipe local data".
 
@@ -237,29 +237,30 @@ The user **records their own examples** and the app recognizes those sounds late
 
 ---
 
-## 7. PHR backend integration (`2025-website`)
+## 7. PHR backend integration (`bherila/phr`)
 
-> Tracked as a GitHub issue in the 2025-website repo; summary here so this spec stands alone.
+> Implemented in the `bherila/phr` repo; summary here so this spec stands alone.
 
 ### Auth
-- The PHR API (`/api/phr/*`) is currently session-cookie only (`['web','auth']`). The repo already has a bearer path: `AuthenticateWebOrMcpRequest` accepts `Authorization: Bearer <token>` validated against sha256 `users.mcp_api_key` (issued from the account API-key page).
-- **MVP**: mount the new respiratory-event routes with that middleware — zero new auth infrastructure; the desktop app stores the existing user API key (OS keychain via `keyring` crate — Keychain on macOS, Credential Manager on Windows).
-- **Later (nice-to-have)**: scoped, per-device revocable tokens (`phr:respiratory-events:write` only), so a lost laptop doesn't hold a full-access key. Out of MVP scope.
+- Most of the PHR API (`/api/phr/*`) is session-cookie only (`['web','auth']`). The endpoints below instead sit behind `AuthenticateWebOrMcpRequest`, which accepts a browser session or `Authorization: Bearer <token>`.
+- The bearer token is either a per-device key (`phr_device_keys`, stored as a hash, individually revocable) or the older per-user key (`users.mcp_api_key`). Expired and revoked tokens are refused.
+- The Apple app gets its device key through "Sign in with PHR" (browser device pairing: `/device-pairing`, then `POST /api/device-pairing/exchange`); pasting a token works too. The app keeps it in the OS keychain (via the `keyring` crate on desktop — Keychain on macOS, Credential Manager on Windows).
 
-### Endpoints (new)
+### Endpoints
 ```
 POST   /api/phr/patients/{patient}/respiratory-events/batch
-       { device_id, source, model_version, events: [ {uuid, event_type,
-         occurred_at, tz_offset_min, duration_ms, confidence, burst_count,
-         peak_dbfs?, mean_dbfs?, noise_floor_dbfs?}, ≤500 ] }
+       { events: [ {client_event_uuid, event_type, occurred_at, tz_offset_min,
+         duration_ms, confidence, burst_count, peak_dbfs?, mean_dbfs?,
+         noise_floor_dbfs?, source, device_id, model_version}, ≤500 ] }
   →    { results: [ {uuid, status: accepted|duplicate|rejected, reason?} ] }
 
-DELETE /api/phr/patients/{patient}/respiratory-events/batch   { uuids: [...] }
+DELETE /api/phr/patients/{patient}/respiratory-events/batch   { uuids: [ ..., ≤500 ] }
+  →    { deleted, results: [ {uuid, status: deleted|not_found} ] }
 POST   /api/phr/patients/{patient}/respiratory-events/flag-batch
        { items: [ {uuid, false_positive, corrected_to}, ≤500 ] }
   →    { flagged, results: [ {uuid, status: flagged|not_found} ] }
 GET    /api/phr/patients/{patient}/respiratory-events?from=&to=&type=&include_false_positives=
-GET    /api/phr/patients/{patient}/respiratory-events/summary?from=&to=&bucket=day
+GET    /api/phr/patients/{patient}/respiratory-events/summary?from=&to=   (daily buckets)
 
 GET    /api/phr/patients/{patient}/sinus-settings
 PUT    /api/phr/patients/{patient}/sinus-settings
@@ -288,7 +289,7 @@ Mirrors the client store: `id`, `phr_patient_id` FK, `client_event_uuid` (unique
 
 `phr_sinus_enrollments`: Teach-mode examples keyed on `client_enrollment_uuid`. Both `client_enrollment_uuid` (`BINARY(16)`) and `embedding` (`VARBINARY(16384)`) are raw binary — byte-identical to the device's SQLite BLOBs, so no float is reformatted in the round trip — carried over the wire as base64. A negative may set `source_event_uuid`, linking it to the event whose misdetection produced it.
 
-See `docs/phr/sinus-sentinel.md` in the PHR repo for the full contract.
+The routes in `routes/api.php` of `bherila/phr`, with their form requests under `app/Http/Requests/PHR/`, are the authoritative contract.
 
 ### Web UI (later, separate PR)
 A "Respiratory" card on the PHR patient page: trend chart (reuse the vitals-trend chart pattern), correlation with medication start/stop dates. Not required for the desktop app to ship.
@@ -359,7 +360,7 @@ CI: `cargo fmt --check`, `clippy -D warnings`, `cargo test` (core runs the golde
 | **M0** | Repo bootstrap, CI, tray skeleton (tray-icon + winit) w/ pause toggle | icon runs on both OSes |
 | **M1** | Audio pipeline + YAMNet 4-class detection, CLI harness + golden corpus | golden-wav scorecard in CI; live sniff detected E2E |
 | **M2** | SQLite store + sessionizer + history window (egui_plot) | events survive restart; false-positive ✕ works |
-| **M3** | Sync engine + backend endpoints live (2025-website issue) | batch upload idempotent; backoff verified by yanking Wi-Fi |
+| **M3** | Sync engine + backend endpoints live (`bherila/phr`) | batch upload idempotent; backoff verified by yanking Wi-Fi |
 | **M4** | Offline-strict mode + export; settings polish; signed builds | offline-strict provably makes zero network calls (test: DNS-blackhole run) |
 | **M5** | Teach mode + Phase B-lite prototype recognition (hawk / nose_blow / snort_suck) + labeling loop | enrolled classes detected live; ≥80 % precision on a held-out self-labeled set; B-full head only if it beats prototypes |
 | **M6** | Mobile shell (path chosen per §10) w/ keep-awake (stretch) | session on phone logs to same PHR patient |

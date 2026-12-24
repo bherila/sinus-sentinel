@@ -427,9 +427,9 @@ pub enum TrainingStatus {
     Untrained,
     /// Some takes, but fewer than `teach_min_takes()`; `needed` more to go.
     Inactive { needed: u32 },
-    /// Enough takes to fire, but the most recent one scored poorly.
+    /// Enough takes to fire, but at most half of the scored ones are clean.
     Active,
-    /// Enough takes, and the latest one was clean.
+    /// Enough takes, and most of the scored ones are clean.
     Ready,
 }
 
@@ -467,8 +467,8 @@ pub struct TeachTake {
     pub synced: bool,
 }
 
-impl From<sinus_core::store::StoredEnrollment> for TeachTake {
-    fn from(value: sinus_core::store::StoredEnrollment) -> Self {
+impl From<sinus_core::store::EnrollmentSummary> for TeachTake {
+    fn from(value: sinus_core::store::EnrollmentSummary) -> Self {
         Self {
             id: value.id,
             created_at: value.created_at,
@@ -512,8 +512,8 @@ pub struct TeachResult {
     pub similarity: f32,
     pub separation: f32,
     pub peak_dbfs: Option<f32>,
-    /// Whether this take alone clears the bar `status` applies. Computed by
-    /// `sinus_app::teach::TeachResult::is_good` so the two cannot disagree.
+    /// Whether the class is `TrainingStatus::Ready` with this take included, so
+    /// this and `ClassTraining::status` cannot disagree.
     pub good: bool,
 }
 
@@ -814,9 +814,6 @@ pub struct AppleEngine {
     /// Kept so `SyncController::new` can open its own connection to the same
     /// database without Swift threading the path through a second time.
     database_path: String,
-    /// Kept so `SyncController::new` uploads under the right `Source` — an
-    /// iPhone must not report as `desktop-mac`.
-    platform: ApplePlatform,
     /// Lets bridge tests prove that insertion, replacement and removal all
     /// traverse the live-reload branch without exposing test state over UniFFI.
     #[cfg(test)]
@@ -880,7 +877,6 @@ impl AppleEngine {
             model_version: version,
             instance,
             database_path,
-            platform: config.platform,
             #[cfg(test)]
             feedback_reload_count: AtomicU64::new(0),
         }))
@@ -1620,7 +1616,6 @@ impl SyncController {
         observer: Arc<dyn SyncObserver>,
     ) -> Result<Arc<SyncController>, AppleEngineError> {
         let store = Store::open(&engine.database_path)?;
-        let source = engine.platform.source();
         let token_store: Arc<dyn TokenStore> = Arc::new(ForeignTokenStore::new(tokens));
         let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
         let manual_requested = Arc::new(AtomicBool::new(false));
@@ -1643,7 +1638,6 @@ impl SyncController {
             std::thread::spawn(move || {
                 run_sync_driver(
                     store,
-                    source,
                     tokens,
                     observer,
                     wake,
@@ -1715,8 +1709,7 @@ impl SyncController {
                 };
             }
         };
-        let source = self._engine.platform.source();
-        sinus_app::sync::check_connection(&store, source, Arc::clone(&self.tokens)).into()
+        sinus_app::sync::check_connection(&store, Arc::clone(&self.tokens)).into()
     }
 
     /// The last snapshot pushed to the observer, for a view that appears after
@@ -1773,10 +1766,8 @@ impl Drop for SyncController {
 /// Mirrors `apps/desktop/src/sync.rs::run_sync`; the difference is that state
 /// reaches the shell via a push (`SyncObserver::on_status`) instead of a
 /// shared-memory struct the UI polls.
-#[allow(clippy::too_many_arguments)]
 fn run_sync_driver(
     mut store: Store,
-    source: Source,
     tokens: Arc<dyn TokenStore>,
     observer: Arc<dyn SyncObserver>,
     wake: Arc<(Mutex<u64>, Condvar)>,
@@ -1784,7 +1775,7 @@ fn run_sync_driver(
     quitting: Arc<AtomicBool>,
     status: Arc<Mutex<SyncStatusSnapshot>>,
 ) {
-    let mut driver = SyncDriver::new(source, FlushPolicy::default(), tokens);
+    let mut driver = SyncDriver::new(FlushPolicy::default(), tokens);
     let mut last_success_epoch_ms: Option<i64> = None;
     let mut observed = wake_generation(&wake);
 
