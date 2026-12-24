@@ -12,6 +12,7 @@ final class EngineHost {
     let history: HistoryModel
     let sync: SyncModel
     let training: TrainingModel
+    let missedSound: MissedSoundModel
     var errorMessage: String?
 
     init() {
@@ -19,10 +20,12 @@ final class EngineHost {
         let history = HistoryModel()
         let sync = SyncModel()
         let training = TrainingModel()
+        let missedSound = MissedSoundModel()
         self.monitor = monitor
         self.history = history
         self.sync = sync
         self.training = training
+        self.missedSound = missedSound
         monitor.onError = { [weak self] in self?.errorMessage = $0 }
         history.onError = { [weak self] in self?.errorMessage = $0 }
         training.onError = { [weak self] in self?.errorMessage = $0 }
@@ -33,6 +36,9 @@ final class EngineHost {
         // not on every flag, since a device-local confirm need not upload.
         history.onSyncRequired = { [weak self] in self?.sync.syncNow() }
         sync.onStatusChanged = { [weak history] in history?.refresh() }
+        missedSound.onSyncRequired = { [weak self] in self?.sync.syncNow() }
+        missedSound.onHistoryChanged = { [weak history] in history?.refresh() }
+        missedSound.onTrainingChanged = { [weak training] in training?.refresh() }
         training.onTrainingChanged = { [weak self] in self?.sync.syncNow() }
         monitor.onCaptureStopped = { [weak training] in training?.cancelTake() }
 
@@ -51,6 +57,7 @@ final class EngineHost {
             history.attach(engine: engine)
             monitor.attach(engine: engine, audio: audio)
             training.attach(engine: engine, audio: audio, modelReady: modelReady)
+            missedSound.attach(engine: engine, modelReady: modelReady)
             monitor.onHistoryChanged = { [weak history] in history?.refresh() }
             history.refresh()
 
@@ -69,6 +76,14 @@ final class EngineHost {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    /// Why "I just made a sound" cannot be used right now, or nil when it can.
+    var missedSoundUnavailableReason: String? {
+        missedSound.unavailableReason(
+            capturing: monitor.isCapturing,
+            recordingTake: training.phase == .armed || training.phase == .recording
+        )
     }
 
     /// Called from `SinusSentinelApp`'s `scenePhase` observer when iOS

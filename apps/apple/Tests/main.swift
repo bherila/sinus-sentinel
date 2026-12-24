@@ -34,6 +34,7 @@ await MainActor.run {
     testConnectionCheckMessage()
     testDevicePairing()
 }
+await testMissedSoundModel()
 
 if failureCount > 0 {
     print("\(failureCount) failing, \(passCount) passing.")

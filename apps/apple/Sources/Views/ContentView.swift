@@ -32,6 +32,8 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 24) {
                 monitoringCard
 
+                MissedSoundView()
+
                 todaySection
 
                 VStack(alignment: .leading, spacing: 8) {

@@ -30,6 +30,9 @@ enum FeedbackMessageFormatter {
             // so this stays total rather than force-unwrapping.
             return correctMessage(effect: result.effect, progress: result.progress, now: targetClass ?? originalClass)
         case .undo:
+            if result.eventRemoved {
+                return "Removed the sound you reported, and the training derived from it."
+            }
             return result.eventChanged
                 ? "Restored the original event and removed the training derived from this feedback."
                 : "This event had no feedback to undo; detection was unchanged."

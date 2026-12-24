@@ -674,6 +674,9 @@ pub struct AppleFeedbackResult {
     /// The event as it now stands, so the caller can replace its row without refetching.
     pub event: AppleEvent,
     pub event_changed: bool,
+    /// The event is gone: undoing the user's own report of a missed sound takes the
+    /// whole report back. `event` is then as it was, and has no row any more.
+    pub event_removed: bool,
     pub classifier_changed: bool,
     pub sync_required: bool,
     pub effect: AppleTrainingEffect,
@@ -686,6 +689,63 @@ pub struct AppleBulkFeedbackResult {
     pub groups_changed: u32,
     pub classifier_changed: bool,
     pub sync_required: bool,
+}
+
+/// Where a report of a missed sound stands. Mirrors `sinus_app::missed::MissedReply`.
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum MissedSoundReply {
+    /// Audio from before the tap is still being analysed. Call `missed_sound_reply`
+    /// again after this long.
+    Listening {
+        retry_after_ms: u32,
+    },
+    Finished {
+        result: MissedSoundResult,
+    },
+}
+
+/// What a report of a missed sound, or undoing it, came to. Swift must use each
+/// bit directly rather than deriving it from the message.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct MissedSoundResult {
+    /// In the wording every shell uses.
+    pub message: String,
+    /// What to pass to `undo_missed_sound`. Nil when there is nothing to undo.
+    pub undo_event_uuid: Option<String>,
+    pub history_changed: bool,
+    pub training_changed: bool,
+    pub sync_required: bool,
+}
+
+impl From<sinus_app::missed::MissedReply> for MissedSoundReply {
+    fn from(value: sinus_app::missed::MissedReply) -> Self {
+        match value {
+            sinus_app::missed::MissedReply::Listening => Self::Listening {
+                retry_after_ms: sinus_app::missed::RETRY.as_millis() as u32,
+            },
+            sinus_app::missed::MissedReply::Finished(report) => Self::Finished {
+                result: MissedSoundResult {
+                    message: report.message(),
+                    undo_event_uuid: report.undo_uuid().map(str::to_string),
+                    history_changed: report.history_changed,
+                    training_changed: report.training_changed,
+                    sync_required: report.sync_required,
+                },
+            },
+        }
+    }
+}
+
+impl From<sinus_app::missed::MissedUndo> for MissedSoundResult {
+    fn from(value: sinus_app::missed::MissedUndo) -> Self {
+        Self {
+            message: value.message().to_string(),
+            undo_event_uuid: None,
+            history_changed: value.feedback.event_changed,
+            training_changed: value.feedback.classifier_changed,
+            sync_required: value.feedback.sync_required,
+        }
+    }
 }
 
 /// The durable origin of one user-visible training group.
@@ -1245,6 +1305,30 @@ impl AppleEngine {
         })
     }
 
+    /// "I just made a sound": log and learn from a sound of this type that the
+    /// detector missed. Usually answers `Listening` first, as a sound takes about two
+    /// seconds to analyse. Monitoring must keep running until the answer is there.
+    pub fn report_missed_sound(
+        &self,
+        event_type: AppleEventType,
+    ) -> Result<MissedSoundReply, AppleEngineError> {
+        Ok(self.lock()?.report_missed_sound(event_type.into())?.into())
+    }
+
+    /// Where the last report stands.
+    pub fn missed_sound_reply(&self) -> Result<MissedSoundReply, AppleEngineError> {
+        Ok(self.lock()?.missed_sound_reply()?.into())
+    }
+
+    /// Take back what a report did, by the uuid it gave. An event the report created
+    /// is removed; one the detector had logged gets its earlier feedback back.
+    pub fn undo_missed_sound(
+        &self,
+        event_uuid: String,
+    ) -> Result<MissedSoundResult, AppleEngineError> {
+        Ok(self.lock()?.undo_missed_sound(&event_uuid)?.into())
+    }
+
     /// Remove one Training group by the id `training_groups` gave it:
     /// `guided:{id}` for a physical Teach take, or an event uuid for canonical
     /// feedback. Policy for telling the two apart lives in
@@ -1627,6 +1711,7 @@ impl AppleEngine {
         Ok(AppleFeedbackResult {
             event: AppleEvent::from_event_and_sync_status(updated, false, confirmed),
             event_changed: outcome.event_changed,
+            event_removed: outcome.event_removed,
             classifier_changed: outcome.classifier_changed,
             sync_required: outcome.sync_required,
             effect: outcome.training_effect.into(),
@@ -2375,6 +2460,69 @@ mod tests {
         emitted.extend(engine.stop_monitoring().unwrap());
         assert_eq!(emitted.len(), 1);
         emitted.into_iter().next().unwrap()
+    }
+
+    /// Poll as Swift does, feeding quiet audio meanwhile.
+    fn missed_sound(engine: &Arc<AppleEngine>, class: AppleEventType) -> MissedSoundResult {
+        let mut reply = engine.report_missed_sound(class).unwrap();
+        for seed in 0..20 {
+            match reply {
+                MissedSoundReply::Finished { result } => return result,
+                MissedSoundReply::Listening { retry_after_ms } => assert!(retry_after_ms > 0),
+            }
+            let quiet = sinus_core::synth::white_noise(3_200, 0.003, seed);
+            engine.push_pcm_16k(quiet).unwrap();
+            reply = engine.missed_sound_reply().unwrap();
+        }
+        panic!("no answer after four seconds of audio");
+    }
+
+    #[test]
+    fn a_missed_sound_is_logged_corrected_and_undone_over_the_bridge() {
+        let (engine, dir) = temp_engine();
+        let now = Utc::now();
+        let off = missed_sound(&engine, AppleEventType::Cough);
+        assert!(off.message.contains("microphone is off"));
+        assert!(!off.history_changed && !off.training_changed && !off.sync_required);
+        assert_eq!(off.undo_event_uuid, None);
+
+        // The tone is detected as a cough, still an open session when tapped.
+        let started = now.timestamp_millis() - 60_000;
+        engine.start_monitoring(started, 0).unwrap();
+        let mut signal = sinus_core::synth::white_noise(32_000, 0.003, 1);
+        signal.extend(sinus_core::synth::sine(6_400, 16_000, 300.0, 0.6));
+        assert!(engine.push_pcm_16k(signal).unwrap().is_empty());
+        let corrected = missed_sound(&engine, AppleEventType::Hawk);
+        assert!(corrected.history_changed && corrected.training_changed);
+        assert!(corrected.sync_required);
+        let detected = corrected.undo_event_uuid.unwrap();
+        let events = engine.history(1, now.timestamp_millis(), 0).unwrap();
+        assert_eq!(events.recent_events.len(), 1);
+        assert_eq!(events.recent_events[0].uuid, detected);
+
+        // With the detection deleted the sound counts as missed after all.
+        engine
+            .lock()
+            .unwrap()
+            .store()
+            .mark_deleted(&detected)
+            .unwrap();
+        let logged = missed_sound(&engine, AppleEventType::Sniffle);
+        let reported = logged.undo_event_uuid.unwrap();
+        assert_ne!(reported, detected);
+        let undone = engine.undo_missed_sound(reported.clone()).unwrap();
+        assert!(undone.history_changed && undone.training_changed && undone.sync_required);
+        assert_eq!(undone.undo_event_uuid, None);
+        let events = engine.history(1, now.timestamp_millis(), 0).unwrap();
+        assert!(events.recent_events.is_empty());
+
+        // The events list can undo it too, and says that the event is gone.
+        let logged = missed_sound(&engine, AppleEventType::Sniffle);
+        let removed = engine.clear_flag(logged.undo_event_uuid.unwrap()).unwrap();
+        assert!(removed.event_changed && removed.event_removed);
+        assert!(engine.stop_monitoring().unwrap().is_empty());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

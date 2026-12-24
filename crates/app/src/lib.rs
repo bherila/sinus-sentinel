@@ -6,6 +6,7 @@
 
 pub mod flag;
 pub mod instance;
+pub mod missed;
 pub mod monitor;
 pub mod review;
 pub mod settings;

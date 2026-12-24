@@ -238,6 +238,27 @@ impl Sessionizer {
         event
     }
 
+    /// Close the sessions that no window from `now_ms` on can extend. Without it a
+    /// session only closes when the next detection arrives, however long that takes.
+    pub fn close_stale(&mut self, now_ms: i64) -> Vec<DetectedEvent> {
+        let mut out = Vec::new();
+        self.flush_stale(now_ms, &mut out);
+        out
+    }
+
+    /// Keep windows that begin before `until_ms` from opening a session, and
+    /// windows of `et` until its usual cooldown after `from_ms` is over.
+    pub fn hold(&mut self, et: EventType, from_ms: i64, until_ms: i64) {
+        for class in EventType::ALL {
+            let mut until = until_ms;
+            if class == et {
+                until = until.max(from_ms + self.cfg.cooldown(et));
+            }
+            let current = self.cooldown_until.entry(class).or_insert(until);
+            *current = (*current).max(until);
+        }
+    }
+
     /// Close any open sessions whose last window is older than `now - merge_gap`.
     fn flush_stale(&mut self, now_ms: i64, out: &mut Vec<DetectedEvent>) {
         let stale: Vec<EventType> = self
@@ -335,6 +356,38 @@ mod tests {
             uncertainty: None,
             embedding: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_session_closes_once_nothing_can_extend_it() {
+        let mut s = Sessionizer::with_defaults();
+        s.observe(obs(EventType::Cough, 0, 0.4, false));
+        assert!(s.close_stale(1_500).is_empty(), "a window now would merge");
+        let events = s.close_stale(1_501);
+        assert_eq!(events.len(), 1);
+        assert!(s.flush().is_empty());
+    }
+
+    #[test]
+    fn a_hold_covers_every_class_briefly_and_its_own_for_the_cooldown() {
+        let mut s = Sessionizer::with_defaults();
+        s.hold(EventType::Hawk, 1_000, 1_975);
+        for (class, at, held) in [
+            (EventType::Cough, 1_500, true),
+            (EventType::Cough, 2_000, false),
+            (EventType::Hawk, 5_500, true),
+            (EventType::Hawk, 6_000, false),
+        ] {
+            s.observe(obs(class, at, 0.9, false));
+            assert_eq!(s.flush().is_empty(), held, "{class:?} at {at}");
+        }
+
+        // It never shortens a cooldown already running.
+        let mut s = Sessionizer::with_defaults();
+        s.hold(EventType::NoseBlow, 0, 975);
+        s.hold(EventType::Cough, 1_000, 1_975);
+        s.observe(obs(EventType::NoseBlow, 9_500, 0.9, false));
+        assert!(s.flush().is_empty());
     }
 
     #[test]

@@ -14,9 +14,10 @@ use sinus_core::classify::proto::PrototypeMatcher;
 use sinus_core::error::{Error, Result};
 use sinus_core::gate::GateDiagnostics;
 use sinus_core::pipeline::{EventContext, PipelineConfig, StreamingPipeline};
-use sinus_core::store::{EventEmbeddingInsert, Store};
+use sinus_core::store::Store;
 use sinus_core::types::{Event, EventType, Source};
 
+use crate::missed::{self, MissedOutcome, MissedReply, MissedSounds, MissedUndo};
 use crate::teach::{self, DuplicateChoice, PendingTake, TakeOutcome, TeachResult};
 
 /// Cosine similarity a personalized prototype must reach to fire, and how far a
@@ -56,6 +57,7 @@ pub struct MonitoringEngine<E: Embedder> {
     /// A near-duplicate take waiting for the user's answer. In memory only, so
     /// quitting discards it.
     pending_duplicate: Option<PendingTake>,
+    missed: MissedSounds,
 }
 
 impl<E: Embedder> MonitoringEngine<E> {
@@ -87,11 +89,13 @@ impl<E: Embedder> MonitoringEngine<E> {
             suppress_persistence: false,
             take_floor_dbfs: None,
             pending_duplicate: None,
+            missed: MissedSounds::default(),
         })
     }
 
     pub fn start_session(&mut self, started_at: DateTime<Utc>, tz_offset_min: i32) {
         self.pipeline.reset_stream();
+        self.missed.reset();
         self.context = Some(EventContext {
             base_time: started_at,
             tz_offset_min,
@@ -133,6 +137,7 @@ impl<E: Embedder> MonitoringEngine<E> {
         let events = self.persist(detected)?;
         self.context = None;
         self.pipeline.reset_stream();
+        self.missed.reset();
         Ok(events)
     }
 
@@ -189,12 +194,16 @@ impl<E: Embedder> MonitoringEngine<E> {
     /// one still waiting for [`MonitoringEngine::resolve_duplicate`].
     pub fn begin_take(&mut self) {
         self.pending_duplicate = None;
+        self.missed.take_began();
         self.suppress_persistence = true;
         self.take_floor_dbfs = self.pipeline.gate_diagnostics().room_floor_dbfs();
     }
 
     /// Resume persisting and forget the take in progress, if any.
     pub fn cancel_take(&mut self) {
+        if self.suppress_persistence {
+            self.missed.take_ended(&self.pipeline);
+        }
         self.suppress_persistence = false;
         self.take_floor_dbfs = None;
     }
@@ -254,6 +263,48 @@ impl<E: Embedder> MonitoringEngine<E> {
         self.pending_duplicate = None;
     }
 
+    /// The user says they just made a sound of this class that was not logged. Ask
+    /// [`missed_sound_reply`](Self::missed_sound_reply) for the outcome if this
+    /// answers [`MissedReply::Listening`]. See [`crate::missed`].
+    pub fn report_missed_sound(&mut self, class: EventType) -> Result<MissedReply> {
+        let refusal = if self.context.is_none() {
+            Some(MissedOutcome::NotMonitoring)
+        } else if self.suppress_persistence {
+            Some(MissedOutcome::TeachInProgress)
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            return Ok(MissedReply::refused(refusal));
+        }
+        self.missed.report(&self.pipeline, class);
+        self.missed_sound_reply()
+    }
+
+    /// Where the last report stands. Monitoring must keep running meanwhile.
+    pub fn missed_sound_reply(&mut self) -> Result<MissedReply> {
+        let Some(context) = &self.context else {
+            return Ok(MissedReply::refused(MissedOutcome::Interrupted));
+        };
+        self.missed.reply(&self.store, &mut self.pipeline, context)
+    }
+
+    /// Take back what a report did to an event. Works after monitoring has stopped.
+    pub fn undo_missed_sound(&mut self, event_uuid: &str) -> Result<MissedUndo> {
+        self.missed
+            .undo(&self.store, &mut self.pipeline, event_uuid)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pipeline(&self) -> &StreamingPipeline<E> {
+        &self.pipeline
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_started_at(&self) -> Option<DateTime<Utc>> {
+        self.context.as_ref().map(|context| context.base_time)
+    }
+
     fn persist(&mut self, detected: Vec<sinus_core::session::DetectedEvent>) -> Result<Vec<Event>> {
         // The pipeline must run regardless of suppression (see push_pcm_16k) so the
         // gate, noise floor and cooldowns stay continuous; only the store write is
@@ -267,12 +318,8 @@ impl<E: Embedder> MonitoringEngine<E> {
             .ok_or_else(|| Error::Config("monitoring session is not active".to_string()))?;
         let mut events = Vec::with_capacity(detected.len());
         for detected in detected {
-            let event = self.pipeline.to_event(&detected, context);
-            self.store.insert_event(&event)?;
-            self.store
-                .put_event_embedding_full(EventEmbeddingInsert::from_detection(
-                    &event, &detected,
-                ))?;
+            let event = missed::store_detection(&self.store, &self.pipeline, context, &detected)?;
+            self.missed.detected(&event, &detected);
             events.push(event);
         }
         Ok(events)

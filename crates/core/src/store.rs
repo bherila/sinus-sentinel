@@ -754,6 +754,13 @@ impl Store {
                  ALTER TABLE events ADD COLUMN decision_margin REAL NULL;
                  ALTER TABLE events ADD COLUMN win_source TEXT NULL;",
             ),
+            (
+                // Whether the user reported this sound rather than the detector
+                // hearing it. Local: the PHR is not told. Undoing the feedback on
+                // such an event has to remove it, as nothing else vouches for it.
+                15,
+                "ALTER TABLE events ADD COLUMN user_reported INTEGER NOT NULL DEFAULT 0;",
+            ),
         ];
 
         // The three worker threads each open their own Store at startup, so on
@@ -834,6 +841,37 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// Insert an event the user reported and the detector did not, with the
+    /// embedding of the window it was heard in.
+    pub fn insert_reported_event(
+        &self,
+        event: &Event,
+        embedding: EventEmbeddingInsert<'_>,
+    ) -> Result<()> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        self.insert_event(event)?;
+        tx.execute(
+            "UPDATE events SET user_reported = 1 WHERE uuid = ?1",
+            params![event.uuid],
+        )?;
+        self.put_event_embedding_full(embedding)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether the user reported this event, as opposed to the detector.
+    pub fn is_user_reported(&self, uuid: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT user_reported FROM events WHERE uuid = ?1",
+                params![uuid],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
     }
 
     /// Decode a row into an [`Event`], or `Ok(None)` if it is unparseable. A health
@@ -2767,6 +2805,7 @@ mod tests {
     /// newest-first, so a new migration needs only its own entry at the top.
     fn rewind_schema_to(store: &Store, version: i64) {
         let undo: &[(i64, &str)] = &[
+            (15, "ALTER TABLE events DROP COLUMN user_reported;"),
             (
                 14,
                 "ALTER TABLE events DROP COLUMN runner_up_class;
