@@ -21,6 +21,7 @@ use chrono::{DateTime, Utc};
 
 use crate::classify::decision::{DecisionEngine, WindowHit, WindowScores};
 use crate::classify::embed::Embedder;
+use crate::classify::head::{self, LabelHead};
 use crate::classify::loudness::{
     self, CandidateSource, LoudnessConfig, LoudnessProfiles, LoudnessRanking,
 };
@@ -486,11 +487,14 @@ pub struct Pipeline<E: Embedder> {
     decision: DecisionEngine,
     proto: Option<PrototypeMatcher>,
     audioset_map: AudiosetMap,
+    /// Only for a backbone it was trained on, see [`head::applies_to`].
+    head: Option<&'static LabelHead>,
 }
 
 impl<E: Embedder> Pipeline<E> {
     pub fn new(cfg: PipelineConfig, embedder: E) -> Self {
         let decision = DecisionEngine::new(cfg.decision.clone());
+        let head = head::applies_to(&embedder.model_version()).then(LabelHead::shipped);
         Pipeline {
             cfg,
             mel: MelFrontend::new(crate::types::SAMPLE_RATE),
@@ -498,7 +502,14 @@ impl<E: Embedder> Pipeline<E> {
             decision,
             proto: None,
             audioset_map: AudiosetMap::default(),
+            head,
         }
+    }
+
+    /// Decide on YAMNet's own scores, to measure what the trained head changes.
+    pub fn without_head(mut self) -> Self {
+        self.head = None;
+        self
     }
 
     /// Attach a prototype matcher for the enrolled custom classes (SPEC §5 B-lite).
@@ -507,7 +518,17 @@ impl<E: Embedder> Pipeline<E> {
         self
     }
 
+    /// What decides events: the backbone, and the trained head when it applies.
     pub fn model_version(&self) -> String {
+        match self.head {
+            Some(_) => format!("{}+{}", self.backbone_version(), head::VERSION),
+            None => self.backbone_version(),
+        }
+    }
+
+    /// What produces embeddings. The head leaves those as they are, so taught
+    /// examples from before and after it are the same kind.
+    pub fn backbone_version(&self) -> String {
         self.embedder.model_version()
     }
 
@@ -638,6 +659,10 @@ impl<E: Embedder> Pipeline<E> {
                 let native = match &features.audioset_scores {
                     Some(a) => self.audioset_map.native_scores(a),
                     None => Default::default(),
+                };
+                let native = match self.head {
+                    Some(head) => head.rescore(&native, &features.embedding),
+                    None => native,
                 };
                 // Personalized examples are deliberately ignored when YAMNet says
                 // speech dominates. This prevents a taught throat sound from
@@ -873,6 +898,10 @@ impl<E: Embedder> StreamingPipeline<E> {
 
     pub fn model_version(&self) -> String {
         self.inner.model_version()
+    }
+
+    pub fn backbone_version(&self) -> String {
+        self.inner.backbone_version()
     }
 
     pub fn embed_patch(&self, patch: &MelPatch, energy_peak: bool) -> Result<Vec<f32>> {
@@ -1204,6 +1233,66 @@ mod tests {
         };
         let event = pipeline.to_event(&result.events[0], &context);
         assert_eq!(event.uncertainty, expected);
+    }
+
+    /// The trained head renames what YAMNet heard, and everything after it treats
+    /// the new label like any other.
+    #[test]
+    fn the_trained_head_corrects_the_label_of_a_native_detection() {
+        let mut native_scores = vec![0.0; crate::classify::embed::AUDIOSET_CLASSES];
+        native_scores[AudiosetMap::default().sneeze] = 0.8;
+        let embedder = |sound, version: &str| MockEmbedder {
+            features: WindowFeatures {
+                audioset_scores: Some(native_scores.clone()),
+                embedding: LabelHead::shipped().clear_example(sound),
+                energy_peak: true,
+            },
+            version: version.to_string(),
+        };
+        let fired = |pipeline: Pipeline<MockEmbedder>| {
+            let signal = synth::sine(16_000 * 2, 16_000, 500.0, 0.8);
+            let events = pipeline.process(&signal).unwrap().events;
+            events
+                .iter()
+                .map(|e| (e.event_type, e.confidence))
+                .collect::<Vec<_>>()
+        };
+        let plain =
+            |sound, version| Pipeline::new(PipelineConfig::default(), embedder(sound, version));
+
+        let renamed = plain("sniffle", "yamnet-test");
+        assert_eq!(renamed.model_version(), "yamnet-test+head@1");
+        assert_eq!(renamed.backbone_version(), "yamnet-test");
+        assert_eq!(fired(renamed), [(EventType::Sniffle, 0.8)]);
+        assert_eq!(fired(plain("none", "yamnet-test")), [], "not a symptom");
+
+        // Without the head, or on a backbone it was not trained on.
+        let sneeze = [(EventType::Sneeze, 0.8)];
+        assert_eq!(
+            fired(plain("sniffle", "yamnet-test").without_head()),
+            sneeze
+        );
+        let other = plain("sniffle", "test");
+        assert_eq!(other.model_version(), "test");
+        assert_eq!(fired(other), sneeze);
+
+        // A sniff the user does not log must not come back as a sneeze.
+        let mut config = PipelineConfig::default();
+        config.decision.enabled.insert(EventType::Sniffle, false);
+        let disabled = Pipeline::new(config, embedder("sniffle", "yamnet-test"));
+        assert_eq!(fired(disabled), []);
+
+        // The user's own examples still outrank it.
+        let taught = Enrollment {
+            class: EventType::NoseBlow,
+            embedding: LabelHead::shipped().clear_example("sniffle"),
+            is_negative: false,
+            negative_scoped: false,
+        };
+        let matcher = PrototypeMatcher::from_enrollments(&vec![taught; 3], 0.65, 0.05);
+        let events = fired(plain("sniffle", "yamnet-test").with_prototypes(matcher));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, EventType::NoseBlow);
     }
 
     /// When loudness ranking changes the winner, the margin belongs to the class
