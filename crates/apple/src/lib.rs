@@ -1643,16 +1643,21 @@ impl SyncController {
             // this thread was still writing to the database, letting another
             // shell take the machine mid-flush.
             let engine = Arc::clone(&engine);
+            let publish = move |snapshot: SyncStatusSnapshot| {
+                if let Ok(mut slot) = status.lock() {
+                    *slot = snapshot.clone();
+                }
+                observer.on_status(snapshot);
+            };
             std::thread::spawn(move || {
                 run_sync_driver(
                     &engine,
                     store,
                     tokens,
-                    observer,
+                    publish,
                     wake,
                     manual_requested,
                     quitting,
-                    status,
                 );
                 drop(engine);
             })
@@ -1770,8 +1775,8 @@ impl Drop for SyncController {
     }
 }
 
-/// The driver thread body: tick `SyncDriver` in a loop, publish each result to
-/// `observer` and the shared `status` cell, and sleep on `wake` between ticks.
+/// The driver thread body: tick `SyncDriver` in a loop, `publish` each result to
+/// the observer and the shared status cell, and sleep on `wake` between ticks.
 /// Mirrors `apps/desktop/src/sync.rs::run_sync`; the difference is that state
 /// reaches the shell via a push (`SyncObserver::on_status`) instead of a
 /// shared-memory struct the UI polls.
@@ -1779,11 +1784,10 @@ fn run_sync_driver(
     engine: &AppleEngine,
     mut store: Store,
     tokens: Arc<dyn TokenStore>,
-    observer: Arc<dyn SyncObserver>,
+    publish: impl Fn(SyncStatusSnapshot),
     wake: Arc<(Mutex<u64>, Condvar)>,
     manual_requested: Arc<AtomicBool>,
     quitting: Arc<AtomicBool>,
-    status: Arc<Mutex<SyncStatusSnapshot>>,
 ) {
     let mut driver = SyncDriver::new(FlushPolicy::default(), tokens);
     let mut last_success_epoch_ms: Option<i64> = None;
@@ -1815,10 +1819,7 @@ fn run_sync_driver(
             error: output.error,
             last_success_epoch_ms,
         };
-        if let Ok(mut slot) = status.lock() {
-            *slot = snapshot.clone();
-        }
-        observer.on_status(snapshot);
+        publish(snapshot);
 
         if output.done {
             break;
