@@ -416,7 +416,7 @@ pub enum TrainingStatus {
     Untrained,
     /// Some takes, but fewer than `teach_min_takes()`; `needed` more to go.
     Inactive { needed: u32 },
-    /// Enough takes to fire, but most of the scored ones are poor.
+    /// Enough takes to fire, but at most half of the scored ones are clean.
     Active,
     /// Enough takes, and most of the scored ones are clean.
     Ready,

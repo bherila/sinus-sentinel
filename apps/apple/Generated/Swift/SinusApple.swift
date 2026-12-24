@@ -4939,7 +4939,7 @@ public enum TrainingStatus: Equatable, Hashable {
     case inactive(needed: UInt32
     )
     /**
-     * Enough takes to fire, but most of the scored ones are poor.
+     * Enough takes to fire, but at most half of the scored ones are clean.
      */
     case active
     /**
