@@ -2200,6 +2200,24 @@ impl Store {
         ))
     }
 
+    /// What [`Store::classifier_enrollment_counts`] would report for `class` if
+    /// the guided take `replaced` had this embedding instead.
+    pub fn classifier_count_after_replacing(
+        &self,
+        class: EventType,
+        replaced: &[u8],
+        embedding: &[f32],
+    ) -> Result<i64> {
+        let mut examples = self.classifier_examples()?;
+        for example in &mut examples {
+            if example.guided_uuid.as_deref() == Some(replaced) {
+                example.enrollment.embedding = embedding.to_vec();
+            }
+        }
+        let counts = activation_counts(&examples, &self.take_policy()?);
+        Ok(counts.get(&class).copied().unwrap_or(0))
+    }
+
     /// The personalized matcher over everything taught so far, or `None` when
     /// that is nothing.
     pub fn prototype_matcher(
