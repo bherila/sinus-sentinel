@@ -174,6 +174,18 @@ violent one are distinguishable. `mean_dbfs` is averaged in the **linear power**
 domain over hops that tile the event without overlap — averaging dB values, or
 averaging per-window means across overlapping patches, would both be wrong.
 
+**Winning-window loudness.** Those columns describe the whole event, whose
+loudest hop may lie outside the window the classifier was most confident about.
+So `event_embeddings` separately keeps the peak, full-window mean and noise floor
+of the exact window its embedding came from, with the embedding dimension, model
+version and `capture_device_id`; `event_feedback` copies them along with the
+embedding. A guided Teach take stores the peak of its embedded window as
+`peak_dbfs` (absolute, so diagnostic only) and `peak_snr_db` over the floor in
+effect just before the take, since a sustained take can itself be adopted as the
+room. Unknown values, including every row from before these columns, stay NULL.
+Apart from a take's `peak_dbfs`, which syncs with the enrollment, they are local
+for now. No classification decision reads any of them.
+
 **False positive vs. correction.** A false positive is a misdetection: retained
 (a health record should keep the fact that the classifier erred) but excluded
 from every count, chart and score. A correction is a real event under the wrong
