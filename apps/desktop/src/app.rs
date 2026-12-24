@@ -8,7 +8,7 @@
 use chrono::Utc;
 use eframe::egui;
 use egui_plot::{Bar, BarChart, Legend, Plot};
-use sinus_core::store::{Store, StoredEnrollment};
+use sinus_core::store::{EnrollmentSummary, Store};
 use sinus_core::sync::Mode;
 use sinus_core::types::{Event, EventType};
 
@@ -852,19 +852,14 @@ impl SinusApp {
         let feedback = self.shared.teach_feedback();
         let busy = matches!(feedback.state, TeachState::Armed | TeachState::Recording);
         let model_ready = self.shared.model() == ModelStatus::Onnx;
-        let enrollments = self.store.enrollments().unwrap_or_default();
+        let enrollments = self.store.enrollment_summaries().unwrap_or_default();
 
         egui::ScrollArea::vertical()
             .id_salt("teach_classes")
             .max_height(360.0)
             .show(ui, |ui| {
                 for class in EventType::ALL {
-                    let class_examples: Vec<_> = enrollments
-                        .iter()
-                        .filter(|stored| {
-                            stored.enrollment.class == class && !stored.enrollment.is_negative
-                        })
-                        .collect();
+                    let class_examples = teach::positive_takes(&enrollments, class);
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
                             ui.strong(class.as_str().replace('_', " "));
@@ -918,7 +913,7 @@ impl SinusApp {
 
         let negative_count = enrollments
             .iter()
-            .filter(|stored| stored.enrollment.is_negative)
+            .filter(|stored| stored.is_negative)
             .count();
         if negative_count > 0 {
             ui.horizontal(|ui| {
@@ -994,15 +989,9 @@ impl SinusApp {
                 ));
             }
             (TeachState::Saved, Some(class)) => {
-                let good = teach::TeachResult {
-                    class,
-                    examples: feedback.examples,
-                    similarity: feedback.similarity,
-                    separation: feedback.separation,
-                    peak_dbfs: None,
-                }
-                .is_good();
-                let verdict = if good {
+                // The badge's own rule, so this line cannot contradict it.
+                let status = teach::class_status(&teach::positive_takes(&enrollments, class));
+                let verdict = if status == ClassStatus::Ready {
                     "good"
                 } else {
                     "keep adding varied samples"
@@ -1068,7 +1057,7 @@ fn class_color(class: EventType, dark: bool) -> egui::Color32 {
 
 /// Renders `teach::class_status` — kept in `sinus_app` so the SwiftUI client's
 /// badge and this one cannot disagree about what "ready" means.
-fn enrollment_status(examples: &[&StoredEnrollment]) -> String {
+fn enrollment_status(examples: &[EnrollmentSummary]) -> String {
     let count = examples.len();
     match teach::class_status(examples) {
         ClassStatus::Untrained => "not trained".to_string(),

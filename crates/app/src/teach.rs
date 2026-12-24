@@ -10,7 +10,7 @@ use sinus_core::classify::proto::PrototypeMatcher;
 use sinus_core::error::{Error, Result};
 use sinus_core::mel::loudest_patch;
 use sinus_core::pipeline::StreamingPipeline;
-use sinus_core::store::{EnrollmentInsert, Store, StoredEnrollment};
+use sinus_core::store::{EnrollmentInsert, EnrollmentSummary, Store};
 use sinus_core::types::{EventType, SAMPLE_RATE};
 
 use crate::monitor::{PROTOTYPE_NEGATIVE_MARGIN, PROTOTYPE_SIM_THRESHOLD};
@@ -87,15 +87,16 @@ pub struct TeachResult {
     pub similarity: f32,
     pub separation: f32,
     pub peak_dbfs: Option<f32>,
+    /// Where the class stands now that this take is stored.
+    pub status: ClassStatus,
 }
 
 impl TeachResult {
-    /// Whether this take is strong enough, on its own, to call the class
-    /// trained — the same bar `class_status` applies to a class's latest take.
+    /// Whether the class is trained with this take included. The class badge's
+    /// own verdict rather than a second rule about this take alone, so the
+    /// message after a recording cannot contradict the badge next to it.
     pub fn is_good(&self) -> bool {
-        self.examples >= MIN_TAKES
-            && self.similarity >= GOOD_SIMILARITY
-            && self.separation >= GOOD_SEPARATION
+        self.status == ClassStatus::Ready
     }
 }
 
@@ -139,6 +140,7 @@ pub fn enroll_take<E: Embedder>(
         .get(&class)
         .copied()
         .unwrap_or(0) as usize;
+    let takes = positive_takes(&store.enrollment_summaries()?, class);
 
     Ok(TeachResult {
         class,
@@ -146,6 +148,7 @@ pub fn enroll_take<E: Embedder>(
         similarity,
         separation,
         peak_dbfs: peak,
+        status: class_status_with_count(examples, &takes),
     })
 }
 
@@ -210,15 +213,37 @@ pub enum ClassStatus {
     Ready,
 }
 
-/// Status for one class from its positive takes, oldest first (as `Store`
-/// returns them) so "latest" unambiguously means "just recorded". Shared by
-/// the per-class badge and `training_snapshot` so the two cannot disagree
-/// about what counts as the newest take.
-pub fn class_status(takes: &[&StoredEnrollment]) -> ClassStatus {
+/// One class's positive takes, oldest first (as `Store` returns them).
+pub fn positive_takes(
+    enrollments: &[EnrollmentSummary],
+    class: EventType,
+) -> Vec<EnrollmentSummary> {
+    enrollments
+        .iter()
+        .filter(|stored| stored.class == class && !stored.is_negative)
+        .cloned()
+        .collect()
+}
+
+/// Whether a take's recorded scores clear the quality bar, or `None` for a take
+/// that was never scored (a class's first one had nothing to compare against).
+fn take_is_good(take: &EnrollmentSummary) -> Option<bool> {
+    let (similarity, separation) = take.similarity.zip(take.separation)?;
+    Some(similarity >= GOOD_SIMILARITY && separation >= GOOD_SEPARATION)
+}
+
+/// Status for one class from its positive takes. Shared by the per-class badge,
+/// `training_snapshot` and `TeachResult` so they cannot disagree.
+///
+/// A class with enough takes is ready once most of its scored takes are good.
+/// The matcher uses every take, so the badge must reflect all of them: one good
+/// take does not redeem a poor set, and one poor take does not undo a good one.
+/// This is display policy only; it has no effect on what the matcher fires on.
+pub fn class_status(takes: &[EnrollmentSummary]) -> ClassStatus {
     class_status_with_count(takes.len(), takes)
 }
 
-fn class_status_with_count(count: usize, guided_takes: &[&StoredEnrollment]) -> ClassStatus {
+fn class_status_with_count(count: usize, guided_takes: &[EnrollmentSummary]) -> ClassStatus {
     if count == 0 {
         return ClassStatus::Untrained;
     }
@@ -227,15 +252,9 @@ fn class_status_with_count(count: usize, guided_takes: &[&StoredEnrollment]) -> 
             needed: MIN_TAKES - count,
         };
     }
-    let latest_good = guided_takes.last().is_some_and(|latest| {
-        latest
-            .similarity
-            .is_some_and(|value| value >= GOOD_SIMILARITY)
-            && latest
-                .separation
-                .is_some_and(|value| value >= GOOD_SEPARATION)
-    });
-    if latest_good {
+    let scored: Vec<bool> = guided_takes.iter().filter_map(take_is_good).collect();
+    let good = scored.iter().filter(|good| **good).count();
+    if good * 2 > scored.len() {
         ClassStatus::Ready
     } else {
         ClassStatus::Active
@@ -245,25 +264,21 @@ fn class_status_with_count(count: usize, guided_takes: &[&StoredEnrollment]) -> 
 pub struct ClassTraining {
     pub class: EventType,
     pub status: ClassStatus,
-    pub takes: Vec<StoredEnrollment>,
+    pub takes: Vec<EnrollmentSummary>,
 }
 
 /// Every class in `EventType::ALL` order, with its positive takes and derived
 /// status, plus the count of learned false-positive suppressions.
 pub fn training_snapshot(store: &Store) -> Result<(Vec<ClassTraining>, usize)> {
-    let enrollments = store.enrollments()?;
+    let enrollments = store.enrollment_summaries()?;
     let classifier_enrollments = store.classifier_enrollments()?;
     let positive_counts = store.classifier_enrollment_counts()?;
     let mut classes = Vec::with_capacity(EventType::ALL.len());
     for class in EventType::ALL {
-        let takes: Vec<StoredEnrollment> = enrollments
-            .iter()
-            .filter(|stored| stored.enrollment.class == class && !stored.enrollment.is_negative)
-            .cloned()
-            .collect();
+        let takes = positive_takes(&enrollments, class);
         let status = class_status_with_count(
             positive_counts.get(&class).copied().unwrap_or(0) as usize,
-            &takes.iter().collect::<Vec<_>>(),
+            &takes,
         );
         classes.push(ClassTraining {
             class,
@@ -394,6 +409,73 @@ mod tests {
         // Three identical takes score a near-perfect repeat similarity against
         // each other with no competing class enrolled, so the class reads ready.
         assert_eq!(status_of(&store), ClassStatus::Ready);
+    }
+
+    #[test]
+    fn readiness_follows_most_scored_takes_not_the_latest_one() {
+        // Status after recording takes with these (similarity, separation) scores.
+        let status = |scores: &[Option<(f32, f32)>]| {
+            let store = Store::open_in_memory().unwrap();
+            for score in scores {
+                store
+                    .add_enrollment_with_quality(
+                        EventType::Hawk,
+                        &[1.0, 0.0],
+                        false,
+                        score.map(|(similarity, _)| similarity),
+                        score.map(|(_, separation)| separation),
+                    )
+                    .unwrap();
+            }
+            class_status(&store.enrollment_summaries().unwrap())
+        };
+        let good = Some((GOOD_SIMILARITY, GOOD_SEPARATION));
+        let unlike = Some((0.2, 0.5));
+        let ambiguous = Some((0.9, 0.0));
+
+        // One good final take does not redeem poor ones, on either measure.
+        assert_eq!(status(&[None, unlike, good]), ClassStatus::Active);
+        assert_eq!(status(&[None, ambiguous, good]), ClassStatus::Active);
+        assert_eq!(
+            status(&[None, unlike, unlike, unlike, good]),
+            ClassStatus::Active
+        );
+        // Nor does one poor final take undo a good set.
+        assert_eq!(status(&[None, good, good, unlike]), ClassStatus::Ready);
+        // More good takes always get there.
+        assert_eq!(status(&[None, unlike, good, good]), ClassStatus::Ready);
+        // Takes from before scores were recorded prove nothing either way.
+        assert_eq!(status(&[None, None, None]), ClassStatus::Active);
+        assert_eq!(status(&[None, good]), ClassStatus::Inactive { needed: 1 });
+    }
+
+    /// The verdict shown after a recording and the class badge read the same rule.
+    #[test]
+    fn take_result_agrees_with_the_class_badge() {
+        let store = Store::open_in_memory().unwrap();
+        let pipeline = pipeline();
+        let badge = |store: &Store| {
+            let (classes, _) = training_snapshot(store).unwrap();
+            classes
+                .iter()
+                .find(|c| c.class == EventType::Hawk)
+                .unwrap()
+                .status
+        };
+        // Two poor takes on record, then clean ones until the majority is good.
+        for _ in 0..2 {
+            store
+                .add_enrollment_with_quality(EventType::Hawk, &[1.0], false, Some(0.1), Some(0.0))
+                .unwrap();
+        }
+        let mut verdicts = Vec::new();
+        for _ in 0..5 {
+            let result = enroll_take(&store, &pipeline, EventType::Hawk, &take_signal()).unwrap();
+            assert_eq!(result.status, badge(&store));
+            verdicts.push(result.is_good());
+        }
+        assert_eq!(verdicts.first(), Some(&false));
+        assert_eq!(verdicts.last(), Some(&true));
     }
 
     #[test]

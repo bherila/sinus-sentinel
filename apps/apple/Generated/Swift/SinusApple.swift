@@ -3674,8 +3674,8 @@ public struct TeachResult: Equatable, Hashable {
     public let separation: Float
     public let peakDbfs: Float?
     /**
-     * Whether this take alone clears the bar `status` applies. Computed by
-     * `sinus_app::teach::TeachResult::is_good` so the two cannot disagree.
+     * Whether the class is `TrainingStatus::Ready` with this take included, so
+     * this and `ClassTraining::status` cannot disagree.
      */
     public let good: Bool
 
@@ -3689,8 +3689,8 @@ public struct TeachResult: Equatable, Hashable {
          * Negative when this was the class's first take — nothing existed to score against.
          */similarity: Float, separation: Float, peakDbfs: Float?,
         /**
-         * Whether this take alone clears the bar `status` applies. Computed by
-         * `sinus_app::teach::TeachResult::is_good` so the two cannot disagree.
+         * Whether the class is `TrainingStatus::Ready` with this take included, so
+         * this and `ClassTraining::status` cannot disagree.
          */good: Bool) {
         self.eventType = eventType
         self.examples = examples
@@ -5014,11 +5014,11 @@ public enum TrainingStatus: Equatable, Hashable {
     case inactive(needed: UInt32
     )
     /**
-     * Enough takes to fire, but the most recent one scored poorly.
+     * Enough takes to fire, but at most half of the scored ones are clean.
      */
     case active
     /**
-     * Enough takes, and the latest one was clean.
+     * Enough takes, and most of the scored ones are clean.
      */
     case ready
 

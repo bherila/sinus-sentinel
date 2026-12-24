@@ -77,6 +77,24 @@ pub struct StoredEnrollment {
     pub synced: bool,
 }
 
+/// A stored enrollment without its embedding: everything a training list or a
+/// readiness badge shows, cheap enough to read on every repaint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnrollmentSummary {
+    pub id: i64,
+    pub class: EventType,
+    pub is_negative: bool,
+    pub created_at: String,
+    /// See [`StoredEnrollment::similarity`].
+    pub similarity: Option<f32>,
+    /// See [`StoredEnrollment::separation`].
+    pub separation: Option<f32>,
+    pub peak_dbfs: Option<f32>,
+    pub model_version: Option<String>,
+    pub source_event_uuid: Option<String>,
+    pub synced: bool,
+}
+
 /// Outcome of removing one physical enrollment row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnrollmentDeletion {
@@ -708,12 +726,19 @@ impl Store {
             .collect())
     }
 
-    /// Uuids of already-uploaded events the user has since deleted — these need a
-    /// server-side DELETE (tombstone sync, SPEC §4.3).
+    /// Uuids of locally deleted events, each needing a server-side DELETE before
+    /// its row can be purged (tombstone sync, SPEC §4.3).
+    ///
+    /// A null `uploaded_at` does not exempt a row: it only means no response
+    /// confirmed the upload. The event may have been deleted while its batch was
+    /// in flight, or the server may have stored it and the response been lost.
+    /// The DELETE is idempotent (an unknown uuid is a `not_found`, not an
+    /// error), so asking about an event the server never had is harmless, while
+    /// dropping the row unasked could leave a deleted event in the PHR for good.
     pub fn pending_tombstones(&self, limit: usize) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT uuid FROM events
-             WHERE deleted = 1 AND uploaded_at IS NOT NULL
+             WHERE deleted = 1
              ORDER BY occurred_at ASC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0))?;
@@ -1217,8 +1242,7 @@ impl Store {
         Ok(())
     }
 
-    /// Physically remove rows (used after a tombstone DELETE is confirmed, or for
-    /// never-uploaded local deletes).
+    /// Physically remove rows, once the server has confirmed their tombstones.
     pub fn purge(&self, uuids: &[String]) -> Result<()> {
         for uuid in uuids {
             self.conn
@@ -1367,11 +1391,11 @@ impl Store {
     pub fn pending_work_count(&self) -> Result<i64> {
         let events = self.pending_count()?;
 
-        let tombstones: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM events WHERE deleted = 1 AND uploaded_at IS NOT NULL",
-            [],
-            |r| r.get(0),
-        )?;
+        let tombstones: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM events WHERE deleted = 1", [], |r| {
+                    r.get(0)
+                })?;
 
         let flags: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM events
@@ -1381,10 +1405,19 @@ impl Store {
             |r| r.get(0),
         )?;
 
+        // A take of a class this build does not know never uploads
+        // (`pending_enrollments` skips it), so counting it would keep the
+        // scheduler flushing for work that can never finish.
+        let known_classes = EventType::ALL
+            .map(|class| format!("'{}'", class.as_str()))
+            .join(", ");
         let enrollments: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM enrollment_examples
-             WHERE ((deleted = 0 AND synced_at IS NULL AND source_event_uuid IS NULL)
-                OR (deleted = 1 AND synced_at IS NOT NULL))",
+            &format!(
+                "SELECT COUNT(*) FROM enrollment_examples
+                 WHERE ((deleted = 0 AND synced_at IS NULL AND source_event_uuid IS NULL
+                         AND class IN ({known_classes}))
+                    OR (deleted = 1 AND synced_at IS NOT NULL))"
+            ),
             [],
             |r| r.get(0),
         )?;
@@ -1664,7 +1697,8 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
-    /// All live enrollments (for rebuilding the prototype matcher).
+    /// All live enrollments, embeddings included. Rows with an unknown class are
+    /// skipped (logged). Use [`Store::enrollment_summaries`] for display.
     pub fn enrollments(&self) -> Result<Vec<StoredEnrollment>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, uuid, class, embedding, is_negative, created_at, similarity, separation,
@@ -1672,7 +1706,40 @@ impl Store {
              FROM enrollment_examples WHERE deleted = 0 ORDER BY id",
         )?;
         let rows = stmt.query_map([], Self::row_to_enrollment)?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        Ok(rows
+            .filter_map(rusqlite::Result::transpose)
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// All live enrollments without their embeddings, oldest first. Rows with an
+    /// unknown class are skipped — silently, since this runs per UI repaint;
+    /// [`Store::classifier_enrollments`] logs them when the matcher is rebuilt.
+    pub fn enrollment_summaries(&self) -> Result<Vec<EnrollmentSummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, class, is_negative, created_at, similarity, separation, peak_dbfs,
+                    model_version, source_event_uuid, synced_at IS NOT NULL
+             FROM enrollment_examples WHERE deleted = 0 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let Some(class) = EventType::parse(&row.get::<_, String>(1)?) else {
+                return Ok(None);
+            };
+            Ok(Some(EnrollmentSummary {
+                id: row.get(0)?,
+                class,
+                is_negative: row.get(2)?,
+                created_at: row.get(3)?,
+                similarity: row.get(4)?,
+                separation: row.get(5)?,
+                peak_dbfs: row.get(6)?,
+                model_version: row.get(7)?,
+                source_event_uuid: row.get(8)?,
+                synced: row.get(9)?,
+            }))
+        })?;
+        Ok(rows
+            .filter_map(rusqlite::Result::transpose)
+            .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// The exact live matcher view: physical guided Teach rows plus virtual
@@ -1709,6 +1776,7 @@ impl Store {
             let class: String = row.get(0)?;
             let blob: Vec<u8> = row.get(1)?;
             let Some(class) = EventType::parse(&class) else {
+                eprintln!("store: skipping matcher example: unknown class {class:?}");
                 return Ok(None);
             };
             let is_negative = row.get::<_, i64>(2)? != 0;
@@ -1760,14 +1828,14 @@ impl Store {
     /// feedback is grouped by event even when it derives two matcher examples.
     pub fn training_groups(&self) -> Result<Vec<TrainingGroup>> {
         let mut groups = Vec::new();
-        for stored in self.enrollments()? {
-            if stored.source_event_uuid.is_some() || stored.enrollment.is_negative {
+        for stored in self.enrollment_summaries()? {
+            if stored.source_event_uuid.is_some() || stored.is_negative {
                 continue;
             }
             groups.push(TrainingGroup {
                 group_id: format!("guided:{}", stored.id),
                 provenance: EnrollmentProvenance::GuidedTake,
-                class: stored.enrollment.class,
+                class: stored.class,
                 original_class: None,
                 created_at: stored.created_at,
                 peak_dbfs: stored.peak_dbfs,
@@ -1830,15 +1898,23 @@ impl Store {
         Ok(groups)
     }
 
-    fn row_to_enrollment(row: &rusqlite::Row) -> rusqlite::Result<StoredEnrollment> {
+    /// Decode a row, or `Ok(None)` (logged) if its class is unknown — corrupt, or
+    /// written by a newer build. As with [`Store::row_to_event`], coercing it to
+    /// some default would misreport it: here, as training for the wrong class.
+    fn row_to_enrollment(row: &rusqlite::Row) -> rusqlite::Result<Option<StoredEnrollment>> {
+        let id: i64 = row.get("id")?;
         let class: String = row.get("class")?;
+        let Some(class) = EventType::parse(&class) else {
+            eprintln!("store: skipping enrollment {id}: unknown class {class:?}");
+            return Ok(None);
+        };
         let blob: Vec<u8> = row.get("embedding")?;
         let synced_at: Option<String> = row.get("synced_at")?;
-        Ok(StoredEnrollment {
-            id: row.get("id")?,
+        Ok(Some(StoredEnrollment {
+            id,
             uuid: row.get("uuid")?,
             enrollment: Enrollment {
-                class: EventType::parse(&class).unwrap_or(EventType::Cough),
+                class,
                 embedding: blob_to_f32(&blob),
                 is_negative: row.get::<_, i64>("is_negative")? != 0,
                 negative_scoped: row.get::<_, i64>("negative_scoped")? != 0,
@@ -1850,7 +1926,7 @@ impl Store {
             model_version: row.get("model_version")?,
             source_event_uuid: row.get("source_event_uuid")?,
             synced: synced_at.is_some(),
-        })
+        }))
     }
 
     /// Delete one enrollment example. Unsynced rows vanish immediately; rows the
@@ -1951,17 +2027,22 @@ impl Store {
 
     // ----- enrollment sync ----------------------------------------------------
 
-    /// Live enrollments the server has not seen yet.
+    /// Live enrollments the server has not seen yet. Rows with an unknown class
+    /// are skipped (logged) and do not use up `limit`; a `LIMIT` in SQL would let
+    /// a full page of them hide every uploadable take queued behind it.
     pub fn pending_enrollments(&self, limit: usize) -> Result<Vec<StoredEnrollment>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, uuid, class, embedding, is_negative, created_at, similarity, separation,
                     peak_dbfs, model_version, source_event_uuid, synced_at, negative_scoped
              FROM enrollment_examples
              WHERE deleted = 0 AND synced_at IS NULL AND source_event_uuid IS NULL
-             ORDER BY id LIMIT ?1",
+             ORDER BY id",
         )?;
-        let rows = stmt.query_map(params![limit as i64], Self::row_to_enrollment)?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let rows = stmt.query_map([], Self::row_to_enrollment)?;
+        Ok(rows
+            .filter_map(rusqlite::Result::transpose)
+            .take(limit)
+            .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Uuids of enrollments deleted here that the server still has.
@@ -2045,6 +2126,22 @@ impl Store {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+impl Store {
+    /// A live, unsynced take as a newer build with a larger taxonomy leaves it.
+    pub(crate) fn add_enrollment_with_unknown_class(&self) {
+        let id = self
+            .add_enrollment(EventType::Cough, &[1.0, 0.0], false)
+            .unwrap();
+        self.conn
+            .execute(
+                "UPDATE enrollment_examples SET class = 'future_class' WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
     }
 }
 
@@ -2516,17 +2613,93 @@ mod tests {
     fn tombstones_are_uploaded_then_deleted() {
         let store = Store::open_in_memory().unwrap();
         store.insert_event(&sample_event("x")).unwrap();
-        // Never uploaded, then deleted → not a tombstone (just drop locally).
-        store.insert_event(&sample_event("y")).unwrap();
-        store.mark_deleted("y").unwrap();
-        assert!(store.pending_tombstones(100).unwrap().is_empty());
-        // Uploaded then deleted → tombstone.
+        // Not deleted → no tombstone, uploaded or not.
         store.mark_uploaded(&["x".to_string()], Utc::now()).unwrap();
+        assert!(store.pending_tombstones(100).unwrap().is_empty());
+        assert_eq!(store.pending_work_count().unwrap(), 0);
+        // Uploaded then deleted → tombstone.
         store.mark_deleted("x").unwrap();
         let tomb = store.pending_tombstones(100).unwrap();
         assert_eq!(tomb, vec!["x".to_string()]);
         store.purge(&tomb).unwrap();
         assert!(store.get_event("x").unwrap().is_none());
+        // Deleted with no confirmed upload → still a tombstone: the server may
+        // hold it all the same, and the row must not linger forever.
+        store.insert_event(&sample_event("y")).unwrap();
+        store.mark_deleted("y").unwrap();
+        assert_eq!(store.pending_work_count().unwrap(), 1);
+        let tomb = store.pending_tombstones(100).unwrap();
+        assert_eq!(tomb, vec!["y".to_string()]);
+        store.purge(&tomb).unwrap();
+        assert!(store.get_event("y").unwrap().is_none());
+        assert_eq!(store.pending_work_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn unknown_enrollment_classes_are_skipped_not_coerced() {
+        let store = Store::open_in_memory().unwrap();
+        // More unknown rows than the upload page below, all queued first.
+        for _ in 0..3 {
+            store.add_enrollment_with_unknown_class();
+        }
+        assert!(store.enrollments().unwrap().is_empty());
+        assert!(store.enrollment_summaries().unwrap().is_empty());
+        assert!(store.training_groups().unwrap().is_empty());
+        assert!(store.pending_enrollments(2).unwrap().is_empty());
+        assert_eq!(
+            store.pending_work_count().unwrap(),
+            0,
+            "a take that can never upload must not keep the scheduler flushing"
+        );
+
+        let good = store
+            .add_enrollment(EventType::Hawk, &[0.0, 1.0], false)
+            .unwrap();
+        let pending = store.pending_enrollments(2).unwrap();
+        assert_eq!(pending.len(), 1, "unknown rows must not starve the queue");
+        assert_eq!(pending[0].id, good);
+        assert_eq!(pending[0].enrollment.class, EventType::Hawk);
+        assert_eq!(store.pending_work_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn enrollment_summaries_match_the_full_rows() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .add_enrollment_with_quality(EventType::Hawk, &[1.0, 0.0], false, Some(0.8), Some(0.2))
+            .unwrap();
+        store
+            .add_enrollment(EventType::Cough, &[0.0, 1.0], true)
+            .unwrap();
+        let gone = store
+            .add_enrollment(EventType::Sneeze, &[0.5, 0.5], false)
+            .unwrap();
+        let synced: Vec<_> = store.enrollments().unwrap()[1..]
+            .iter()
+            .map(|stored| stored.uuid.clone())
+            .collect();
+        store.mark_enrollments_synced(&synced).unwrap();
+        store.delete_enrollment(gone).unwrap();
+
+        let expected: Vec<_> = store
+            .enrollments()
+            .unwrap()
+            .into_iter()
+            .map(|stored| EnrollmentSummary {
+                id: stored.id,
+                class: stored.enrollment.class,
+                is_negative: stored.enrollment.is_negative,
+                created_at: stored.created_at,
+                similarity: stored.similarity,
+                separation: stored.separation,
+                peak_dbfs: stored.peak_dbfs,
+                model_version: stored.model_version,
+                source_event_uuid: stored.source_event_uuid,
+                synced: stored.synced,
+            })
+            .collect();
+        assert_eq!(expected.len(), 2);
+        assert_eq!(store.enrollment_summaries().unwrap(), expected);
     }
 
     #[test]

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Error, Result};
 use crate::store::Store;
 use crate::token::TokenStore;
-use crate::types::{Event, Source};
+use crate::types::Event;
 
 /// Sync behaviour mode (SPEC §4.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,8 +299,6 @@ pub struct SyncConfig {
     /// PHR patient id the events bind to.
     pub patient_id: i64,
     pub device_id: String,
-    pub source: Source,
-    pub model_version: String,
     /// Max events per request (SPEC: ≤500).
     pub batch_size: usize,
 }
@@ -1097,7 +1095,7 @@ mod tests {
             noise_floor_dbfs: Some(-50.0),
             uncertainty: None,
             model_version: "test@0".into(),
-            source: Source::DesktopMac,
+            source: crate::types::Source::DesktopMac,
             device_id: "dev".into(),
             uploaded_at: None,
             deleted: false,
@@ -1133,6 +1131,15 @@ mod tests {
 
     impl Mock {
         fn start(routes: Vec<(&'static str, &'static str)>) -> Mock {
+            Mock::start_with(routes, |_| {})
+        }
+
+        /// As [`Mock::start`], running `before_response` with each request once
+        /// it has fully arrived, while the client is still waiting for the answer.
+        fn start_with(
+            routes: Vec<(&'static str, &'static str)>,
+            before_response: impl Fn(&Captured) + Send + 'static,
+        ) -> Mock {
             let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
             let url = format!("http://{}", server.server_addr());
             let captured = Arc::new(Mutex::new(Vec::new()));
@@ -1158,11 +1165,13 @@ mod tests {
                     req.as_reader().read_to_string(&mut body).ok();
 
                     let last_body = body.clone();
-                    sink.lock().unwrap().push(Captured {
+                    let request = Captured {
                         method: method.clone(),
                         path: path.clone(),
                         body,
-                    });
+                    };
+                    before_response(&request);
+                    sink.lock().unwrap().push(request);
 
                     let key = format!("{method} {path}");
                     let (code, payload) = match routes.get(&key) {
@@ -1334,8 +1343,6 @@ mod tests {
             base_url,
             patient_id: 7,
             device_id: "dev-1".into(),
-            source: Source::DesktopMac,
-            model_version: "test@0".into(),
             batch_size: 500,
         }
     }
@@ -1515,6 +1522,86 @@ mod tests {
 
         let sent = mock.body_for("DELETE", EVENTS_BATCH).unwrap();
         assert!(sent.contains("\"uuids\":[\"x\"]"));
+    }
+
+    /// The user deletes an event after its batch was sent but before the answer
+    /// is recorded. Whether that answer arrives or is lost, the PHR may hold the
+    /// event, so the row must survive until its DELETE has gone out.
+    #[test]
+    fn deleting_an_event_during_its_upload_still_reaches_the_server() {
+        for response_arrives in [true, false] {
+            let path = std::env::temp_dir().join(format!("sinus-{}.db", uuid::Uuid::new_v4()));
+            let mut store = Store::open(&path).unwrap();
+            store.insert_event(&sample_event("a")).unwrap();
+            store.insert_event(&sample_event("b")).unwrap();
+
+            let mut routes = quiet_routes();
+            routes.push(("DELETE /api/phr/patients/7/respiratory-events/batch", "{}"));
+            if response_arrives {
+                routes.push((
+                    "POST /api/phr/patients/7/respiratory-events/batch",
+                    r#"{"results":[{"uuid":"a","status":"accepted"},{"uuid":"b","status":"accepted"}]}"#,
+                ));
+            }
+            // The UI thread's own connection, as in the app.
+            let ui = Store::open(&path).unwrap();
+            let mock = Mock::start_with(routes, move |request| {
+                if request.method == "POST" && request.path == EVENTS_BATCH {
+                    ui.mark_deleted("a").unwrap();
+                    if !response_arrives {
+                        ui.mark_deleted("b").unwrap();
+                    }
+                }
+            });
+            let engine = engine_for(mock.url.clone());
+
+            let first = engine.flush(&mut store);
+            if response_arrives {
+                assert_eq!(first.unwrap().deleted, 1);
+                assert!(store.get_event("b").unwrap().is_some());
+            } else {
+                assert!(first.is_err());
+                assert!(store.pending_work_count().unwrap() > 0);
+                assert_eq!(engine.flush(&mut store).unwrap().deleted, 2);
+                assert!(store.get_event("b").unwrap().is_none());
+            }
+            let sent = mock.body_for("DELETE", EVENTS_BATCH).unwrap();
+            assert!(sent.contains("\"a\""), "{sent}");
+            assert!(store.get_event("a").unwrap().is_none(), "row is purged");
+            assert_eq!(store.pending_work_count().unwrap(), 0);
+
+            drop((mock, store));
+            for suffix in ["", "-wal", "-shm"] {
+                std::fs::remove_file(format!("{}{suffix}", path.display())).ok();
+            }
+        }
+    }
+
+    /// Takes of an unknown class are never sent, and neither block a known one
+    /// queued behind them nor keep the scheduler believing there is work left.
+    #[test]
+    fn unknown_enrollment_classes_do_not_block_the_upload_queue() {
+        let mut routes = quiet_routes();
+        routes.push((
+            "POST /api/phr/patients/7/sinus-enrollments/batch",
+            ACCEPT_ALL,
+        ));
+        let mock = Mock::start(routes);
+
+        let mut store = Store::open_in_memory().unwrap();
+        for _ in 0..ENROLLMENT_BATCH_SIZE + 1 {
+            store.add_enrollment_with_unknown_class();
+        }
+        store
+            .add_enrollment(EventType::Hawk, &[0.1, 0.2], false)
+            .unwrap();
+
+        let outcome = engine_for(mock.url.clone()).flush(&mut store).unwrap();
+        assert_eq!(outcome.enrollments_pushed, 1);
+        let sent = mock.body_for("POST", ENROLLMENTS_BATCH).unwrap();
+        assert!(sent.contains("\"class\":\"hawk\""));
+        assert!(!sent.contains("cough"));
+        assert_eq!(store.pending_work_count().unwrap(), 0);
     }
 
     #[test]
