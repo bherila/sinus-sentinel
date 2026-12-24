@@ -38,6 +38,7 @@ private func makeGroup(id: String = "g1") -> TrainingGroup {
         originalEventType: nil,
         createdAt: "now",
         peakDbfs: nil,
+        peakSnrDb: nil,
         modelVersion: nil,
         synced: false
     )

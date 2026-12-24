@@ -635,6 +635,11 @@ void uniffi_sinus_apple_fn_method_tokenprovider_set_token(uint64_t ptr, RustBuff
 void uniffi_sinus_apple_fn_method_tokenprovider_clear_token(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SINUS_APPLE_FN_FUNC_LOUDNESS_LABEL
+#define UNIFFI_FFIDEF_UNIFFI_SINUS_APPLE_FN_FUNC_LOUDNESS_LABEL
+RustBuffer uniffi_sinus_apple_fn_func_loudness_label(RustBuffer peak_dbfs, RustBuffer peak_snr_db, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SINUS_APPLE_FN_FUNC_TEACH_COUNTDOWN_SAMPLES
 #define UNIFFI_FFIDEF_UNIFFI_SINUS_APPLE_FN_FUNC_TEACH_COUNTDOWN_SAMPLES
 uint32_t uniffi_sinus_apple_fn_func_teach_countdown_samples(RustCallStatus *_Nonnull out_status
@@ -911,6 +916,12 @@ void ffi_sinus_apple_rust_future_free_void(uint64_t handle
 #ifndef UNIFFI_FFIDEF_FFI_SINUS_APPLE_RUST_FUTURE_COMPLETE_VOID
 #define UNIFFI_FFIDEF_FFI_SINUS_APPLE_RUST_FUTURE_COMPLETE_VOID
 void ffi_sinus_apple_rust_future_complete_void(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_SINUS_APPLE_CHECKSUM_FUNC_LOUDNESS_LABEL
+#define UNIFFI_FFIDEF_UNIFFI_SINUS_APPLE_CHECKSUM_FUNC_LOUDNESS_LABEL
+uint16_t uniffi_sinus_apple_checksum_func_loudness_label(void
+
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_SINUS_APPLE_CHECKSUM_FUNC_TEACH_COUNTDOWN_SAMPLES
