@@ -31,8 +31,18 @@ struct RecentEventsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Events")
-                .font(.title2.bold())
+            HStack {
+                Text("Events")
+                    .font(.title2.bold())
+                Spacer()
+                Button {
+                    host.history.openDay()
+                } label: {
+                    Label("Browse by Day", systemImage: "calendar")
+                }
+                .keyboardShortcut("d", modifiers: .command)
+                .help("See and fix any day's events (⌘D)")
+            }
 
             Picker("Show", selection: $filter) {
                 Text("Recent").tag(EventFilter.recent)
@@ -117,10 +127,11 @@ struct RecentEventsView: View {
     }()
 }
 
-private struct RecentEventRow: View {
+/// One event with its feedback actions, shared with `DayEventsView`.
+struct RecentEventRow: View {
     @Environment(EngineHost.self) private var host
     let event: AppleEvent
-    let explanation: String?
+    var explanation: String?
 
     /// A report, a correction, and a confirmation are all undoable — each is
     /// a user judgement recorded with one tap, and any of them can be a
@@ -191,6 +202,8 @@ private struct RecentEventRow: View {
             Text("\(primaryText)\(Text(detailText).foregroundStyle(.secondary))")
                 .strikethrough(event.falsePositive)
                 .opacity(event.falsePositive ? 0.6 : 1.0)
+                // VoiceOver does not announce a strikethrough.
+                .accessibilityValue(event.falsePositive ? "Reported as not an event" : "")
 
             Spacer()
 
@@ -247,11 +260,14 @@ private struct RecentEventRow: View {
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             if !event.falsePositive {
-                Button(role: .destructive) {
+                // Tinted rather than given the destructive role, which makes the
+                // list animate the row away. A reported event stays, struck out.
+                Button {
                     host.history.reportFalsePositive(event)
                 } label: {
                     Label("Not an event", systemImage: "xmark")
                 }
+                .tint(.red)
             }
             if isUndoable {
                 Button {

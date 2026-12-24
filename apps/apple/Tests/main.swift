@@ -27,6 +27,8 @@ func expect(_ condition: @autoclosure () -> Bool, _ label: String) {
 await MainActor.run {
     testFeedbackMessageFormatter()
     testHistoryModel()
+    testHistoryModelDays()
+    testDayName()
     testTrainingModel()
     testServerUrlNormalizer()
     testConnectionCheckMessage()

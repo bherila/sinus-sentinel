@@ -1,3 +1,5 @@
+import Foundation
+
 /// A fake `HistoryEngineProtocol` that records which method fired and
 /// returns a canned result/error, so `testHistoryModel` can drive
 /// `HistoryModel` without a real `AppleEngine`.
@@ -6,10 +8,18 @@ private final class MockHistoryEngine: HistoryEngineProtocol {
     var historySnapshot = makeEmptyHistorySnapshot()
     var historyCallCount = 0
     var calledMethods: [String] = []
+    var dayError: Error?
+    var dayQueries: [DayQuery] = []
 
     func history(days: UInt32, nowEpochMs: Int64, timezoneOffsetMinutes: Int32) throws -> HistorySnapshot {
         historyCallCount += 1
         return historySnapshot
+    }
+
+    func dayEvents(query: DayQuery, nowEpochMs: Int64, timezoneOffsetMinutes: Int32) throws -> DayEvents {
+        dayQueries.append(query)
+        if let dayError { throw dayError }
+        return makeDayEvents(dateIso8601: query.dateIso8601 ?? "2026-07-23")
     }
 
     func reportFalsePositive(eventUuid: String) throws -> AppleFeedbackResult {
@@ -159,4 +169,118 @@ func testHistoryModel() {
         model.recharacterize(makeEvent(eventType: .sneeze, originalEventType: .cough), to: .hawk)
         expect(engine.calledMethods == ["recharacterize"], "a third class is a real correction")
     }
+}
+
+@MainActor
+func testHistoryModelDays() {
+    // Opening loads that day; opening without one loads today, and then sticks
+    // to the date it got rather than following the clock past midnight.
+    do {
+        let engine = MockHistoryEngine()
+        let model = HistoryModel()
+        model.attach(engine: engine)
+        model.refresh()
+        expect(engine.dayQueries.isEmpty, "no day is loaded until one is opened")
+
+        model.openDay("2026-07-20")
+        expect(model.isDayOpen, "openDay opens the day view")
+        expect(model.day?.dateIso8601 == "2026-07-20", "openDay loads the chosen day")
+
+        model.openDay()
+        expect(engine.dayQueries.last?.dateIso8601 == nil, "openDay without a date asks for today")
+        model.refresh()
+        expect(engine.dayQueries.last?.dateIso8601 == "2026-07-23", "a reload asks for the day that was opened")
+
+        let loads = engine.dayQueries.count
+        model.closeDay()
+        model.refresh()
+        expect(engine.dayQueries.count == loads, "a closed day is not reloaded")
+    }
+
+    // Previous and next go where the engine says, and nowhere when it says nil.
+    do {
+        let engine = MockHistoryEngine()
+        let model = HistoryModel()
+        model.attach(engine: engine)
+        model.openDay()
+
+        model.showNextDay()
+        expect(engine.dayQueries.count == 1, "there is no day after today")
+        model.filterDay(by: .sneeze)
+        model.showPreviousDay()
+        expect(engine.dayQueries.last?.dateIso8601 == "2026-07-22", "previous asks for the engine's previous day")
+        expect(engine.dayQueries.last?.eventType == .sneeze, "the type filter survives a change of day")
+        model.openDay()
+        expect(model.dayEventType == nil, "opening a day starts unfiltered")
+    }
+
+    // Feedback given from a day keeps the judged event listed, until the user
+    // moves to another list.
+    do {
+        let engine = MockHistoryEngine()
+        let model = HistoryModel()
+        model.attach(engine: engine)
+        model.confirm(makeEvent())
+        model.openDay("2026-07-20")
+        expect(model.message == nil, "an earlier outcome does not carry over to the day")
+        expect(engine.dayQueries.last?.keepUuids == [], "nothing is kept before it is judged there")
+
+        model.filterDay(by: .cough)
+        model.recharacterize(makeEvent(), to: .hawk)
+        expect(engine.dayQueries.last?.keepUuids == ["test-uuid"], "a corrected event is kept on the filtered list")
+        expect(engine.dayQueries.last?.eventType == .cough, "feedback leaves the filter alone")
+        expect(model.message != nil, "feedback from a day reports its outcome")
+
+        model.filterDay(by: .hawk)
+        expect(engine.dayQueries.last?.keepUuids == [], "a new filter starts over")
+        expect(engine.dayQueries.last?.dateIso8601 == "2026-07-20", "a new filter stays on the same day")
+
+        model.confirm(makeEvent())
+        model.closeDay()
+        expect(model.message == nil && model.lastJudged == nil, "closing the day leaves its outcome behind")
+    }
+
+    // Show more asks for a longer list, and a reload keeps its length.
+    do {
+        let engine = MockHistoryEngine()
+        let model = HistoryModel()
+        model.attach(engine: engine)
+        model.openDay()
+        model.showMoreOfDay()
+        model.refresh()
+        expect(
+            engine.dayQueries.map(\.limit) == [1, 2, 2].map { $0 * HistoryModel.dayPageSize },
+            "showing more raises the limit and a reload keeps it"
+        )
+    }
+
+    // A day that fails to load must not show another day's events under its
+    // name, while a failed reload keeps what is there.
+    do {
+        let engine = MockHistoryEngine()
+        let model = HistoryModel()
+        model.attach(engine: engine)
+        model.openDay()
+        engine.dayError = AppleEngineError.Engine(message: "busy")
+        model.refresh()
+        expect(model.day != nil && model.dayError != nil, "a failed reload keeps the list and says so")
+        model.showPreviousDay()
+        expect(model.day == nil && model.dayError != nil, "a failed day shows no events")
+
+        engine.dayError = nil
+        model.loadDay()
+        expect(model.day?.dateIso8601 == "2026-07-22" && model.dayError == nil, "retrying loads the day that failed")
+    }
+}
+
+func testDayName() {
+    let locale = Locale(identifier: "en_US")
+    func name(_ isoDate: String, _ daysAgo: UInt32) -> String {
+        DayName.text(isoDate: isoDate, daysAgo: daysAgo, locale: locale)
+    }
+    expect(name("2026-07-23", 0) == "Today", "today is named")
+    expect(name("2026-07-22", 1) == "Yesterday", "yesterday is named")
+    expect(name("2026-07-21", 2) == "Tuesday, July 21", "other days read as a weekday and date")
+    expect(name("2025-07-23", 365) == "Wednesday, July 23, 2025", "a day over a year back names its year")
+    expect(name("not-a-date", 2) == "not-a-date", "an unreadable date is shown as it is")
 }

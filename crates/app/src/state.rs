@@ -4,7 +4,8 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Duration, FixedOffset, NaiveDate, TimeZone, Utc};
-use sinus_core::store::Store;
+use sinus_core::error::Result;
+use sinus_core::store::{EventWithSyncStatus, Store};
 use sinus_core::types::EventType;
 
 /// Count events per class in `[from, to)`.
@@ -77,6 +78,69 @@ pub fn daily_histogram_at_offset(
             }
         })
         .collect()
+}
+
+/// Which events of a day to list.
+#[derive(Debug, Clone, Default)]
+pub struct DayQuery {
+    /// `None`, or a day that has not started yet, means the day containing `now`.
+    pub date: Option<NaiveDate>,
+    /// Only events currently labelled as this class.
+    pub event_type: Option<EventType>,
+    /// Events to list whatever their class: those judged while the list was
+    /// open, so that correcting one does not make it vanish from a filtered list.
+    pub keep: Vec<String>,
+    /// Most events to return, newest first.
+    pub limit: usize,
+}
+
+/// One local day's events, newest first, reported misdetections included so
+/// they can be undone.
+#[derive(Debug, Clone)]
+pub struct DayEvents {
+    pub date: NaiveDate,
+    /// 0 for the day containing `now`.
+    pub days_ago: i64,
+    /// `None` when nothing was recorded before this day.
+    pub previous: Option<NaiveDate>,
+    /// `None` when this is the day containing `now`.
+    pub next: Option<NaiveDate>,
+    pub events: Vec<EventWithSyncStatus>,
+    /// How many events matched, including those `limit` left out.
+    pub total: usize,
+}
+
+/// The events behind one bar of [`daily_histogram_at_offset`], using the same
+/// fixed offset so that a bar and its list agree on where the day starts.
+pub fn day_events_at_offset(
+    store: &Store,
+    query: &DayQuery,
+    now: DateTime<Utc>,
+    offset_minutes: i32,
+) -> Result<DayEvents> {
+    let offset = fixed_offset(offset_minutes);
+    let today = now.with_timezone(&offset).date_naive();
+    let date = query.date.map_or(today, |date| date.min(today));
+    let start = local_midnight_utc(date, offset);
+    let end = start + Duration::days(1);
+    let (events, total) = store.events_of_type_with_sync_status(
+        start,
+        end,
+        query.event_type,
+        &query.keep,
+        query.limit,
+    )?;
+    let has_earlier = !store
+        .recent_events_limited(DateTime::UNIX_EPOCH, start, 1)?
+        .is_empty();
+    Ok(DayEvents {
+        date,
+        days_ago: (today - date).num_days(),
+        previous: has_earlier.then(|| date - Duration::days(1)),
+        next: (date < today).then(|| date + Duration::days(1)),
+        events,
+        total,
+    })
 }
 
 /// This machine's current UTC offset in minutes. Shells that have a richer
@@ -225,6 +289,96 @@ mod tests {
             Some(1)
         );
         assert!(today_counts_at_offset(&store, now, 0).is_empty());
+    }
+
+    fn named(uuid: &str, et: EventType, at: &str) -> sinus_core::types::Event {
+        sinus_core::types::Event {
+            uuid: uuid.into(),
+            ..event(et, at.parse().unwrap())
+        }
+    }
+
+    fn uuids(day: &DayEvents) -> Vec<&str> {
+        day.events.iter().map(|e| e.event.uuid.as_str()).collect()
+    }
+
+    #[test]
+    fn day_events_match_the_bar_at_the_same_offset() {
+        let store = Store::open_in_memory().unwrap();
+        // UTC-7: the local 23rd runs from 07:00Z on the 23rd to 07:00Z on the 24th.
+        let now = "2026-07-24T20:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let offset = -7 * 60;
+        for (uuid, at) in [
+            ("before", "2026-07-23T06:59:59Z"),
+            ("first", "2026-07-23T07:00:00Z"),
+            ("last", "2026-07-24T06:59:59Z"),
+            ("after", "2026-07-24T07:00:00Z"),
+        ] {
+            store
+                .insert_event(&named(uuid, EventType::Cough, at))
+                .unwrap();
+        }
+        let bars = daily_histogram_at_offset(&store, 3, now, offset);
+        let list = |date| {
+            let query = DayQuery {
+                date,
+                limit: 10,
+                ..Default::default()
+            };
+            day_events_at_offset(&store, &query, now, offset).unwrap()
+        };
+
+        let yesterday = list(Some(bars[1].date));
+        assert_eq!(uuids(&yesterday), ["last", "first"]);
+        assert_eq!(yesterday.total as i64, bars[1].total());
+        assert_eq!(yesterday.days_ago, 1);
+        assert_eq!(yesterday.previous, Some(bars[0].date));
+        assert_eq!(yesterday.next, Some(bars[2].date));
+
+        // Nothing is older than the oldest day, or newer than today.
+        assert_eq!(list(Some(bars[0].date)).previous, None);
+        let today = list(None);
+        assert_eq!(uuids(&today), ["after"]);
+        assert_eq!((today.date, today.days_ago), (bars[2].date, 0));
+        assert_eq!(today.next, None);
+        assert_eq!(list(today.date.succ_opt()).date, today.date);
+    }
+
+    #[test]
+    fn day_events_keep_reports_and_say_when_there_are_more() {
+        let store = Store::open_in_memory().unwrap();
+        let now = "2026-07-24T20:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        for (uuid, et, at) in [
+            ("cough", EventType::Cough, "2026-07-24T10:00:00Z"),
+            ("reported", EventType::Cough, "2026-07-24T11:00:00Z"),
+            ("deleted", EventType::Cough, "2026-07-24T12:00:00Z"),
+            ("sneeze", EventType::Sneeze, "2026-07-24T13:00:00Z"),
+        ] {
+            store.insert_event(&named(uuid, et, at)).unwrap();
+        }
+        store.mark_deleted("deleted").unwrap();
+        crate::flag::report_false_positive(&store, "reported").unwrap();
+        let list = |event_type, keep: &[&str], limit| {
+            let query = DayQuery {
+                event_type,
+                keep: keep.iter().map(|uuid| uuid.to_string()).collect(),
+                limit,
+                ..Default::default()
+            };
+            day_events_at_offset(&store, &query, now, 0).unwrap()
+        };
+
+        assert_eq!(uuids(&list(None, &[], 10)), ["sneeze", "reported", "cough"]);
+        let cut = list(None, &[], 2);
+        assert_eq!(uuids(&cut), ["sneeze", "reported"]);
+        assert_eq!(cut.total, 3);
+
+        // A correction moves an event to its new class, unless it is kept.
+        let coughs = Some(EventType::Cough);
+        crate::flag::recharacterize(&store, "cough", EventType::Hawk).unwrap();
+        assert_eq!(uuids(&list(coughs, &[], 10)), ["reported"]);
+        assert_eq!(uuids(&list(coughs, &["cough"], 10)), ["reported", "cough"]);
+        assert_eq!(uuids(&list(Some(EventType::Hawk), &[], 10)), ["cough"]);
     }
 
     #[test]

@@ -14,6 +14,26 @@ final class HistoryModel {
     /// own Undo is not there to use.
     private(set) var lastJudged: AppleEvent?
 
+    /// Whether the user is browsing one day's events. Separate from `day` so
+    /// that a view on its way out keeps showing what it showed.
+    private(set) var isDayOpen = false
+    /// The day being browsed, or `nil` until it has loaded.
+    private(set) var day: DayEvents?
+    /// Why the day could not be loaded, or reloaded when `day` is still set.
+    private(set) var dayError: String?
+    /// The type `day` is filtered to, or `nil` for every type.
+    private(set) var dayEventType: AppleEventType?
+
+    /// How many more events each "Show More" adds.
+    static let dayPageSize: UInt32 = 200
+    /// The day asked for, or `nil` for today.
+    private var dayDate: String?
+    private var dayLimit = HistoryModel.dayPageSize
+    /// Events judged on the list being shown. Correcting one can take it out of
+    /// the type being shown; it stays listed so the correction can be seen and
+    /// undone.
+    private var dayJudged: Set<String> = []
+
     var onError: (String?) -> Void = { _ in }
     /// Raised only when a feedback operation actually requires a sync, so the
     /// host can request one without this model knowing `SyncModel` exists.
@@ -34,11 +54,84 @@ final class HistoryModel {
             snapshot = try engine.history(
                 days: 7,
                 nowEpochMs: Self.nowMilliseconds,
-                timezoneOffsetMinutes: Int32(TimeZone.current.secondsFromGMT() / 60)
+                timezoneOffsetMinutes: Self.timezoneOffsetMinutes
             )
         } catch {
             onError(error.localizedDescription)
         }
+        if isDayOpen {
+            loadDay()
+        }
+    }
+
+    /// Browse the events of one day of `snapshot`, or of today.
+    func openDay(_ isoDate: String? = nil) {
+        isDayOpen = true
+        showDay(isoDate, eventType: nil)
+    }
+
+    func closeDay() {
+        guard isDayOpen else { return }
+        isDayOpen = false
+        // The outcome was about a row that is no longer in sight.
+        message = nil
+        lastJudged = nil
+    }
+
+    func showPreviousDay() {
+        guard let date = day?.previousDateIso8601 else { return }
+        showDay(date, eventType: dayEventType)
+    }
+
+    func showNextDay() {
+        guard let date = day?.nextDateIso8601 else { return }
+        showDay(date, eventType: dayEventType)
+    }
+
+    func filterDay(by eventType: AppleEventType?) {
+        guard eventType != dayEventType else { return }
+        showDay(dayDate, eventType: eventType)
+    }
+
+    func showMoreOfDay() {
+        dayLimit += Self.dayPageSize
+        loadDay()
+    }
+
+    /// Also the way to retry a day that failed to load.
+    func loadDay() {
+        guard let engine else { return }
+        do {
+            let loaded = try engine.dayEvents(
+                query: DayQuery(
+                    dateIso8601: dayDate,
+                    eventType: dayEventType,
+                    keepUuids: Array(dayJudged),
+                    limit: dayLimit
+                ),
+                nowEpochMs: Self.nowMilliseconds,
+                timezoneOffsetMinutes: Self.timezoneOffsetMinutes
+            )
+            day = loaded
+            dayError = nil
+            // "Today" stays the day it was opened on when midnight passes.
+            dayDate = loaded.dateIso8601
+        } catch {
+            dayError = error.localizedDescription
+        }
+    }
+
+    /// A different list, so nothing about the previous one carries over: not
+    /// its rows if this one fails to load, nor its outcome message.
+    private func showDay(_ isoDate: String?, eventType: AppleEventType?) {
+        dayDate = isoDate
+        dayEventType = eventType
+        dayLimit = Self.dayPageSize
+        dayJudged = []
+        day = nil
+        message = nil
+        lastJudged = nil
+        loadDay()
     }
 
     /// Report a misdetection. Wording mirrors `app.rs::report_false_positive`.
@@ -115,6 +208,9 @@ final class HistoryModel {
         )
         lastJudged = action != .undo && result.eventChanged ? result.event : nil
         if result.eventChanged {
+            if isDayOpen {
+                dayJudged.insert(result.event.uuid)
+            }
             refresh()
         }
         if result.syncRequired {
@@ -130,6 +226,10 @@ final class HistoryModel {
         message = "That event is no longer on this device."
         lastJudged = nil
         refresh()
+    }
+
+    private static var timezoneOffsetMinutes: Int32 {
+        Int32(TimeZone.current.secondsFromGMT() / 60)
     }
 
     private static var nowMilliseconds: Int64 {

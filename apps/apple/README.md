@@ -70,6 +70,20 @@ it into the app bundle. Without it, `PreviewModelRunner` returns neutral,
 correctly shaped values so the UI and capture lifecycle can run without false
 detections.
 
+## Fixing older events
+
+The Recent list covers five minutes. To confirm, report, correct or undo anything
+older, open its day: tap it in the 7-day chart, or use **Browse by Day** (⌘D)
+beside the Events heading, which starts at today and is the way in from the
+keyboard and VoiceOver. ⌘← and ⌘→ move between days, and the list can be narrowed
+to one type.
+
+`AppleEngine::day_events` decides what is listed; `HistoryModel` holds the open day
+and `DayEventsView` renders it. Days start where the chart's do, at the current
+UTC offset. Reported events stay listed, struck through, and an event corrected
+from a filtered list stays on it until the day or the filter changes. At most 200
+events load at a time; past that the list says how many there are and offers more.
+
 ## One app per machine
 
 The SwiftUI app and the menu-bar app share one database, so only one may run at a
