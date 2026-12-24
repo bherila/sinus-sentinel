@@ -49,6 +49,7 @@ func makeEmptyHistorySnapshot() -> HistorySnapshot {
         today: [],
         days: [],
         recentEvents: [],
+        needsReview: [],
         congestionScorePerMonitoredHour: 0,
         monitoredHours: 0
     )

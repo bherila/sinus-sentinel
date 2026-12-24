@@ -9,6 +9,10 @@ final class HistoryModel {
     /// Result of the last report/confirm/recharacterize/undo, for the History
     /// window to render under the list — mirrors `app.rs`'s `history_message`.
     private(set) var message: String?
+    /// The event the last action judged, while that can still be undone. Any
+    /// feedback takes an event off the Needs Review list at once, so its row's
+    /// own Undo is not there to use.
+    private(set) var lastJudged: AppleEvent?
 
     var onError: (String?) -> Void = { _ in }
     /// Raised only when a feedback operation actually requires a sync, so the
@@ -109,6 +113,7 @@ final class HistoryModel {
             originalClass: originalClass,
             targetClass: targetClass
         )
+        lastJudged = action != .undo && result.eventChanged ? result.event : nil
         if result.eventChanged {
             refresh()
         }
@@ -123,6 +128,7 @@ final class HistoryModel {
     /// looking actionable.
     private func reportStale() {
         message = "That event is no longer on this device."
+        lastJudged = nil
         refresh()
     }
 

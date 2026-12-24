@@ -102,6 +102,29 @@ func testHistoryModel() {
         )
     }
 
+    // An event judged from Needs Review leaves that list, so the model keeps
+    // it for Undo until it is undone or turns out not to exist.
+    do {
+        let engine = MockHistoryEngine()
+        let model = HistoryModel()
+        model.attach(engine: engine)
+
+        model.confirm(makeEvent())
+        expect(model.lastJudged?.uuid == "test-uuid", "a judged event can be undone")
+        model.clearFlag(makeEvent())
+        expect(model.lastJudged == nil, "an undone event cannot be undone again")
+
+        engine.feedbackResult = .success(makeFeedbackResult(eventChanged: false))
+        model.confirm(makeEvent())
+        expect(model.lastJudged == nil, "feedback that changed nothing has no undo")
+
+        engine.feedbackResult = .success(makeFeedbackResult())
+        model.reportFalsePositive(makeEvent())
+        engine.feedbackResult = .failure(AppleEngineError.NotFound(uuid: "test-uuid"))
+        model.clearFlag(makeEvent())
+        expect(model.lastJudged == nil, "an event that is gone has no undo")
+    }
+
     // A stale uuid produces the distinct NotFound message and still
     // refreshes, so the row that no longer exists disappears from the list.
     do {
