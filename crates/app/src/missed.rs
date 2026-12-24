@@ -373,23 +373,31 @@ impl MissedSounds {
             }));
         };
 
+        let unaccounted = candidates.iter().copied().filter(|w| !covered(w));
+        let missed = most_likely(unaccounted, class, tapped_ms);
+
         // 1. The detector logged that sound as this very type, and the user had not
-        //    seen it. Their own earlier report they have seen, so then this is about
-        //    another sound, if there is one.
+        //    seen it. Not so if they have answered about the event, or it is their own
+        //    earlier report: they have seen those, so this is about another sound, if
+        //    there is one. The same if the detector heard a hint of this type in a
+        //    sound that has no event: that one is what is missing. Without a hint it
+        //    is far more often some noise.
         let noticed = events.iter().rev().find(|(logged, event)| {
             logged.tapped_ms.is_none() && logged.covers(heard) && same_type(event)
         });
         if let Some((_, event)) = noticed {
-            let event = event.clone();
-            return self.already_logged(store, pipeline, event);
+            let hinted = missed.is_some_and(|w| w.score(class) >= HINT_SCORE);
+            if !hinted && answer(store, &event.uuid)?.0 == EventFeedbackState::None {
+                let event = event.clone();
+                return self.already_logged(store, pipeline, event);
+            }
         }
 
         // 2. Something stood out that no event accounts for. This comes before
         //    correcting an event, even a louder one: the user reports a sound that
         //    is missing, and turning a cough that was logged correctly into the
         //    sniffle that followed it would spoil two labels at once.
-        let unaccounted = candidates.iter().copied().filter(|w| !covered(w));
-        if let Some(window) = most_likely(unaccounted, class, tapped_ms) {
+        if let Some(window) = missed {
             let detected = window.as_detection(class);
             return self.log(store, pipeline, context, &detected, tapped_ms);
         }
@@ -615,8 +623,8 @@ mod tests {
     use sinus_core::synth;
     use sinus_core::types::Source;
 
-    /// Tones the detector logs as a cough, scores too low to log, and takes for
-    /// speech.
+    /// Tones the detector logs as a cough, scores too low to log as a cough or a
+    /// sniffle, and takes for speech.
     const COUGH: f32 = 300.0;
     const FAINT: f32 = 1500.0;
     const SPEECH: f32 = 4500.0;
@@ -639,6 +647,7 @@ mod tests {
                 scores.fill(0.0);
                 scores[map.speech] = if is_speech { 0.9 } else { 0.0 };
                 scores[map.sniff] = if is_faint { 0.1 } else { 0.0 };
+                scores[map.cough] = scores[map.sniff];
             }
             Ok(features)
         }
@@ -940,6 +949,74 @@ mod tests {
         assert!(first.undo_uuid().is_some());
         assert_eq!(again.undo_uuid(), None);
         assert!(!again.history_changed && !again.sync_required);
+        assert_eq!(examples(&engine).len(), 1);
+    }
+
+    /// The cough that was logged is louder, but the user reports the one that was not.
+    #[test]
+    fn a_missed_sound_is_found_beside_a_louder_logged_one_of_its_type() {
+        let mut engine = engine();
+        tone(&mut engine, COUGH, LOUD);
+        quiet(&mut engine, 2.5);
+        tone(&mut engine, FAINT, SOFT);
+        quiet(&mut engine, 1.0);
+        let first = report(&mut engine, EventType::Cough);
+        assert!(logged(&first).peak_dbfs.unwrap() < -25.0);
+        let both = [(EventType::Cough, false), (EventType::Cough, true)];
+        assert_eq!(events(&engine), both);
+        assert_eq!(examples(&engine).len(), 1, "the logged one is left alone");
+
+        // An impatient second tap finds nothing more to log.
+        let again = report(&mut engine, EventType::Cough);
+        assert!(matches!(again.outcome, MissedOutcome::AlreadyLogged { .. }));
+        assert_eq!(events(&engine), both);
+    }
+
+    /// Without a hint of the type the logged event is the better guess, but only
+    /// until the user, having been told of it, reports the sound again.
+    #[test]
+    fn repeating_a_report_reaches_a_sound_without_a_hint() {
+        let mut engine = engine();
+        tone(&mut engine, COUGH, LOUD);
+        quiet(&mut engine, 2.5);
+        tone(&mut engine, NOISE, SOFT);
+        quiet(&mut engine, 1.0);
+        let first = report(&mut engine, EventType::Cough);
+        assert!(matches!(
+            first.outcome,
+            MissedOutcome::AlreadyLogged {
+                confirmed: true,
+                ..
+            }
+        ));
+        let second = report(&mut engine, EventType::Cough);
+        assert!(logged(&second).peak_dbfs.unwrap() < -25.0);
+        // And that is as far as repeating it goes.
+        let third = report(&mut engine, EventType::Cough);
+        assert_eq!(third.undo_uuid(), None);
+        assert_eq!(
+            events(&engine),
+            [(EventType::Cough, false), (EventType::Cough, true)]
+        );
+    }
+
+    #[test]
+    fn tapping_twice_for_one_logged_sound_adds_nothing() {
+        let mut engine = engine();
+        tone(&mut engine, COUGH, LOUD);
+        quiet(&mut engine, 1.0);
+        report(&mut engine, EventType::Cough);
+        let again = report(&mut engine, EventType::Cough);
+        assert!(matches!(
+            again.outcome,
+            MissedOutcome::AlreadyLogged {
+                confirmed: false,
+                ..
+            }
+        ));
+        quiet(&mut engine, 5.0);
+        engine.stop_session().unwrap();
+        assert_eq!(events(&engine), [(EventType::Cough, false)]);
         assert_eq!(examples(&engine).len(), 1);
     }
 
