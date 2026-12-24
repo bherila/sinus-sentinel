@@ -14,6 +14,7 @@ use sinus_core::types::{loudness_label, Event, EventType};
 
 use crate::shared::{ModelStatus, SharedStatus, TeachState};
 use sinus_app::instance::InstanceGuard;
+use sinus_app::review::{self, ReviewItem};
 use sinus_app::settings;
 use sinus_app::state::{self, local_offset_minutes, PauseState};
 use sinus_app::teach::{self, ClassStatus};
@@ -38,6 +39,13 @@ mod ids {
 enum Tab {
     History,
     Settings,
+}
+
+/// Which events the History list shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryFilter {
+    Recent,
+    NeedsReview,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +108,7 @@ fn tray_state(mode: Mode, paused: bool, shared: &SharedStatus) -> TrayState {
 /// A pending action from the recent-events list, applied after the row loop so
 /// the store is not mutated while it is being iterated.
 enum HistoryAction {
+    Confirm(Event),
     Report(Event),
     Recharacterize(Event, EventType),
     Restore(Event),
@@ -143,6 +152,7 @@ struct HistorySnapshot {
     today: std::collections::HashMap<EventType, i64>,
     histogram: Vec<state::DayCount>,
     recent: Vec<Event>,
+    needs_review: Vec<ReviewItem>,
 }
 
 pub struct SinusApp {
@@ -161,6 +171,10 @@ pub struct SinusApp {
     instance: InstanceGuard,
     pending_enrollment_action: Option<EnrollmentAction>,
     history_message: String,
+    history_filter: HistoryFilter,
+    /// The event last judged from Needs Review. It leaves that list at once, so
+    /// this is what its Undo acts on.
+    last_reviewed: Option<Event>,
     history: HistorySnapshot,
     window_visible: bool,
     #[cfg(not(test))]
@@ -220,6 +234,8 @@ impl SinusApp {
             instance,
             pending_enrollment_action: None,
             history_message: String::new(),
+            history_filter: HistoryFilter::Recent,
+            last_reviewed: None,
             history: HistorySnapshot::default(),
             window_visible: false,
             #[cfg(not(test))]
@@ -267,6 +283,53 @@ impl SinusApp {
                 self.form.enrollment_message = format!("Could not update training: {error}");
             }
         }
+    }
+
+    /// Confirm that the detector's current label is right. See
+    /// `report_false_positive` for why the rules live in `sinus_app::flag`.
+    fn confirm(&mut self, event: &Event) {
+        let outcome = match sinus_app::flag::confirm_event(&self.store, &event.uuid) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.history_message = format!("Could not confirm the event: {error}");
+                return;
+            }
+        };
+        if outcome.classifier_changed {
+            self.shared.request_enrollment_reload();
+        }
+        if outcome.event_changed {
+            self.shared.notify_history_changed();
+        }
+        if outcome.sync_required {
+            self.shared.request_sync_now();
+        }
+
+        // Same wording as the SwiftUI client's `FeedbackMessageFormatter`.
+        let class = label(event.effective_type());
+        self.history_message = match (outcome.training_effect, outcome.progress) {
+            (sinus_app::flag::TrainingEffect::Applied, Some(progress))
+                if progress.positive_examples < progress.activation_threshold =>
+            {
+                let needed = progress.activation_threshold - progress.positive_examples;
+                format!(
+                    "Confirmed the {class} — learning from this event: {} of {} examples; \
+                     {needed} more needed.",
+                    progress.positive_examples, progress.activation_threshold
+                )
+            }
+            (sinus_app::flag::TrainingEffect::Applied, _) => {
+                format!("Confirmed the {class} and updated detection immediately.")
+            }
+            (sinus_app::flag::TrainingEffect::Unavailable, _) => format!(
+                "Confirmed the {class}. No local embedding was available, so detection was \
+                 not retrained."
+            ),
+            (sinus_app::flag::TrainingEffect::Unchanged, _) => {
+                format!("This {class} was already confirmed; no duplicate training was added.")
+            }
+            (sinus_app::flag::TrainingEffect::Removed, _) => format!("Confirmed the {class}."),
+        };
     }
 
     /// Report a misdetection. Policy lives in `sinus_app::flag` so every shell
@@ -488,6 +551,7 @@ impl SinusApp {
             .store
             .recent_events(now - chrono::Duration::days(7), now)
             .unwrap_or_default();
+        self.history.needs_review = review::needs_review(&self.store, now).unwrap_or_default();
         self.history.generation = generation;
         self.history.day = Some(day);
         self.history.refreshed_at = Some(std::time::Instant::now());
@@ -642,17 +706,51 @@ impl SinusApp {
             );
         }
 
-        // Flagged events stay in this list (struck through, with an undo) even
-        // though they are excluded from every count above.
-        let events = &self.history.recent;
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.history_filter, HistoryFilter::Recent, "Recent");
+            ui.selectable_value(
+                &mut self.history_filter,
+                HistoryFilter::NeedsReview,
+                format!("Needs review ({})", self.history.needs_review.len()),
+            )
+            .on_hover_text("The past week's least certain detections, most uncertain first");
+        });
+        let reviewing = self.history_filter == HistoryFilter::NeedsReview;
+
+        // Flagged events stay in the recent list (struck through, with an undo)
+        // even though they are excluded from every count above. Events that need
+        // review have no feedback yet, so any feedback takes them off that list.
+        let events: Vec<(&Event, Option<String>)> = if reviewing {
+            let items = self.history.needs_review.iter();
+            items
+                .map(|item| (&item.stored.event, Some(item.explanation())))
+                .collect()
+        } else {
+            let recent = self.history.recent.iter().take(200);
+            recent.map(|event| (event, None)).collect()
+        };
+        if reviewing && events.is_empty() {
+            ui.label("nothing to review");
+        }
         let mut action: Option<HistoryAction> = None;
         egui::ScrollArea::vertical()
             .max_height(220.0)
             .show(ui, |ui| {
-                for e in events.iter().take(200) {
+                for (e, explanation) in events {
                     let flagged = e.false_positive_at.is_some();
                     let corrected = e.corrected_to.is_some();
                     ui.horizontal(|ui| {
+                        if reviewing
+                            && ui
+                                .button("✔")
+                                .on_hover_text(
+                                    "Confirm: this label is right. Teaches the detector \
+                                     from this event",
+                                )
+                                .clicked()
+                        {
+                            action = Some(HistoryAction::Confirm(e.clone()));
+                        }
                         // Both a report and a correction are undoable — a
                         // correction is just as much a user judgement that can
                         // be wrong.
@@ -692,6 +790,9 @@ impl SinusApp {
                         if let Some(loudness) = loudness_label(e.peak_dbfs, e.peak_snr_db()) {
                             text.push_str(&format!("  {loudness}"));
                         }
+                        if let Some(explanation) = explanation {
+                            text.push_str(&format!("  {explanation}"));
+                        }
 
                         let mut rich = egui::RichText::new(text);
                         if flagged {
@@ -725,14 +826,41 @@ impl SinusApp {
                 }
             });
 
+        if let Some(action) = &action {
+            self.last_reviewed = match action {
+                HistoryAction::Confirm(event)
+                | HistoryAction::Report(event)
+                | HistoryAction::Recharacterize(event, _)
+                    if reviewing =>
+                {
+                    Some(event.clone())
+                }
+                _ => None,
+            };
+        }
         match action {
+            Some(HistoryAction::Confirm(event)) => self.confirm(&event),
             Some(HistoryAction::Report(event)) => self.report_false_positive(&event),
             Some(HistoryAction::Recharacterize(event, class)) => self.recharacterize(&event, class),
             Some(HistoryAction::Restore(event)) => self.clear_flag(&event),
             None => {}
         }
         if !self.history_message.is_empty() {
-            ui.label(&self.history_message);
+            let mut undo = false;
+            ui.horizontal(|ui| {
+                ui.label(&self.history_message);
+                undo = reviewing
+                    && self.last_reviewed.is_some()
+                    && ui
+                        .button("↺ Undo")
+                        .on_hover_text("Undo, and put the event back on this list")
+                        .clicked();
+            });
+            if undo {
+                if let Some(event) = self.last_reviewed.take() {
+                    self.clear_flag(&event);
+                }
+            }
         }
     }
 

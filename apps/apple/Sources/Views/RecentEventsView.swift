@@ -1,9 +1,26 @@
 import SwiftUI
 
+private enum EventFilter: Hashable {
+    case recent, needsReview
+}
+
+private struct ListedEvent {
+    let event: AppleEvent
+    /// Why the event needs review, when that is why it is listed.
+    var explanation: String?
+}
+
 /// Mirrors `app.rs`'s "Recent events" list: detail per row plus the flag
-/// actions, and the "heard something" indicator while the gate is open.
+/// actions, and the "heard something" indicator while the gate is open. The
+/// Needs Review filter lists the detections the engine was least sure of, with
+/// the same actions; the engine decides which, and in what order.
 struct RecentEventsView: View {
     @Environment(EngineHost.self) private var host
+    @State private var filter = EventFilter.recent
+
+    private var needsReview: [AppleReviewItem] {
+        host.history.snapshot?.needsReview ?? []
+    }
 
     private func events(at date: Date) -> [AppleEvent] {
         let cutoff = Int64(date.addingTimeInterval(-5 * 60).timeIntervalSince1970 * 1_000)
@@ -14,46 +31,76 @@ struct RecentEventsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Recent")
+            Text("Events")
                 .font(.title2.bold())
+
+            Picker("Show", selection: $filter) {
+                Text("Recent").tag(EventFilter.recent)
+                Text("Needs Review (\(needsReview.count))").tag(EventFilter.needsReview)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
 
             if host.monitor.status?.gateOpen == true {
                 Text("heard something at \(heardTimeText) — classifying…")
                     .foregroundStyle(.blue)
             }
 
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                let currentEvents = events(at: context.date)
-                if currentEvents.isEmpty {
-                    Text("No events in the last 5 minutes")
-                        .foregroundStyle(.secondary)
-                } else {
-                    #if os(iOS)
-                    // Swipe actions only exist on `List` rows; macOS keeps the
-                    // ScrollView/LazyVStack below with its labeled buttons.
-                    List(currentEvents, id: \.uuid) { event in
-                        RecentEventRow(event: event)
-                    }
-                    .listStyle(.plain)
-                    .frame(height: min(CGFloat(currentEvents.count) * 48, 260))
-                    #else
-                    ScrollView {
-                        LazyVStack(spacing: 0) {
-                            ForEach(currentEvents, id: \.uuid) { event in
-                                RecentEventRow(event: event)
-                            }
-                        }
-                    }
-                    .frame(height: min(CGFloat(currentEvents.count) * 48, 260))
-                    #endif
+            switch filter {
+            case .recent:
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    eventList(
+                        events(at: context.date).map { ListedEvent(event: $0) },
+                        emptyText: "No events in the last 5 minutes"
+                    )
                 }
+            case .needsReview:
+                eventList(
+                    needsReview.map { ListedEvent(event: $0.event, explanation: $0.explanation) },
+                    emptyText: "Nothing to review"
+                )
             }
 
             if let message = host.history.message {
-                Text(message)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                HStack {
+                    Text(message)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    if filter == .needsReview, let event = host.history.lastJudged {
+                        Button("Undo") {
+                            host.history.clearFlag(event)
+                        }
+                        .help("Undo, and put the event back on this list")
+                    }
+                }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func eventList(_ rows: [ListedEvent], emptyText: String) -> some View {
+        if rows.isEmpty {
+            Text(emptyText)
+                .foregroundStyle(.secondary)
+        } else {
+            #if os(iOS)
+            // Swipe actions only exist on `List` rows; macOS keeps the
+            // ScrollView/LazyVStack below with its labeled buttons.
+            List(rows, id: \.event.uuid) { row in
+                RecentEventRow(event: row.event, explanation: row.explanation)
+            }
+            .listStyle(.plain)
+            .frame(height: min(CGFloat(rows.count) * 48, 260))
+            #else
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(rows, id: \.event.uuid) { row in
+                        RecentEventRow(event: row.event, explanation: row.explanation)
+                    }
+                }
+            }
+            .frame(height: min(CGFloat(rows.count) * 48, 260))
+            #endif
         }
     }
 
@@ -73,6 +120,7 @@ struct RecentEventsView: View {
 private struct RecentEventRow: View {
     @Environment(EngineHost.self) private var host
     let event: AppleEvent
+    let explanation: String?
 
     /// A report, a correction, and a confirmation are all undoable — each is
     /// a user judgement recorded with one tap, and any of them can be a
@@ -243,6 +291,9 @@ private struct RecentEventRow: View {
         var text = "  conf \(String(format: "%.2f", event.confidence))  x\(event.burstCount)"
         if let loudness = loudnessLabel(peakDbfs: event.peakDbfs, peakSnrDb: event.peakSnrDb) {
             text += "  \(loudness)"
+        }
+        if let explanation {
+            text += "  \(explanation)"
         }
         return text
     }

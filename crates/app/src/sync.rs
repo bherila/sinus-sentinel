@@ -663,6 +663,7 @@ mod tests {
             peak_dbfs: Some(-9.5),
             mean_dbfs: Some(-21.0),
             noise_floor_dbfs: Some(-50.0),
+            uncertainty: None,
             model_version: "test@0".into(),
             source: sinus_core::types::Source::DesktopMac,
             device_id: "dev".into(),

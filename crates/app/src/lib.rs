@@ -7,6 +7,7 @@
 pub mod flag;
 pub mod instance;
 pub mod monitor;
+pub mod review;
 pub mod settings;
 pub mod state;
 pub mod sync;

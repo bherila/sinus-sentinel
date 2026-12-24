@@ -15,6 +15,7 @@ pub struct AudiosetMap {
     pub throat_clearing: usize,
     pub sneeze: usize,
     pub sniff: usize,
+    pub breathing: usize,
 }
 
 impl Default for AudiosetMap {
@@ -25,6 +26,7 @@ impl Default for AudiosetMap {
             throat_clearing: 43,
             sneeze: 44,
             sniff: 45,
+            breathing: 36,
         }
     }
 }
@@ -38,6 +40,8 @@ pub struct NativeScores {
     pub sneeze: f32,
     /// Speech score — feeds the speech guard, not an event type.
     pub speech: f32,
+    /// Breathing score — recorded only as a possible runner-up, never decided on.
+    pub breathing: f32,
 }
 
 impl AudiosetMap {
@@ -51,6 +55,7 @@ impl AudiosetMap {
             sniffle: get(self.sniff),
             sneeze: get(self.sneeze),
             speech: get(self.speech),
+            breathing: get(self.breathing),
         }
     }
 }
@@ -77,10 +82,12 @@ mod tests {
         let map = AudiosetMap::default();
         let mut v = vec![0.0f32; 521];
         v[0] = 0.7; // speech
+        v[36] = 0.3; // breathing
         v[42] = 0.6; // cough
         v[45] = 0.4; // sniff → sniffle
         let ns = map.native_scores(&v);
         assert_eq!(ns.speech, 0.7);
+        assert_eq!(ns.breathing, 0.3);
         assert_eq!(ns.cough, 0.6);
         assert_eq!(ns.sniffle, 0.4);
         assert_eq!(ns.sneeze, 0.0);

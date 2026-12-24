@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use crate::types::{EventType, WindowLoudness};
+use crate::types::{DecisionUncertainty, EventType, WindowLoudness};
 
 /// Sessionizer tuning (SPEC §4.1 ⑤).
 #[derive(Debug, Clone)]
@@ -102,6 +102,8 @@ pub struct WindowObservation {
     pub energy_peak: bool,
     /// Loudness of this window, when the gate retained the hops behind it.
     pub levels: Option<WindowLevels>,
+    /// How contested this window's decision was, when the pipeline measured it.
+    pub uncertainty: Option<DecisionUncertainty>,
     /// Backbone embedding of the window (empty when unavailable). The closed
     /// event carries the embedding of its highest-confidence window so a false
     /// positive can later be enrolled as a negative example.
@@ -126,6 +128,8 @@ pub struct DetectedEvent {
     /// The adaptive noise floor when the event started, dBFS. `peak - floor` is
     /// how loud the sound was relative to the room.
     pub noise_floor_dbfs: Option<f32>,
+    /// How contested the decision was in the highest-confidence window.
+    pub uncertainty: Option<DecisionUncertainty>,
     /// Embedding of the highest-confidence window in the session (empty when the
     /// backbone produced none). Kept locally only — never uploaded.
     pub embedding: Vec<f32>,
@@ -135,11 +139,13 @@ pub struct DetectedEvent {
 }
 
 /// What is retained from the highest-confidence window. Always replaced as a
-/// unit, so the embedding and its loudness cannot drift onto different windows.
+/// unit, so the embedding, its loudness and how contested it was cannot drift
+/// onto different windows.
 #[derive(Debug, Clone)]
 struct BestWindow {
     embedding: Vec<f32>,
     loudness: Option<WindowLoudness>,
+    uncertainty: Option<DecisionUncertainty>,
 }
 
 impl BestWindow {
@@ -147,6 +153,7 @@ impl BestWindow {
         BestWindow {
             embedding: obs.embedding.clone(),
             loudness: obs.levels.as_ref().map(WindowLevels::loudness),
+            uncertainty: obs.uncertainty,
         }
     }
 }
@@ -222,6 +229,7 @@ impl Sessionizer {
             peak_dbfs: s.peak_dbfs,
             mean_dbfs: s.mean_dbfs(),
             noise_floor_dbfs: s.noise_floor_dbfs,
+            uncertainty: s.best.uncertainty,
             embedding: s.best.embedding,
             embedding_loudness: s.best.loudness,
         };
@@ -324,6 +332,7 @@ mod tests {
             confidence: conf,
             timestamp_ms: t,
             energy_peak: peak,
+            uncertainty: None,
             embedding: Vec::new(),
         }
     }
@@ -469,6 +478,28 @@ mod tests {
         assert_eq!(event.embedding, vec![2.0]);
         assert_eq!(event.embedding_loudness, None);
         assert_eq!(event.peak_dbfs, Some(-40.0));
+    }
+
+    #[test]
+    fn event_carries_uncertainty_of_highest_confidence_window() {
+        use crate::types::{RunnerUpClass, ScoreSource};
+        let contested = |margin: f32| {
+            Some(DecisionUncertainty {
+                win_source: ScoreSource::Native,
+                runner_up: Some(RunnerUpClass::Event(EventType::Sniffle)),
+                runner_up_score: Some(0.3),
+                margin: Some(margin),
+            })
+        };
+        let mut s = Sessionizer::with_defaults();
+        for (t, confidence, margin) in [(0, 0.4, 0.1), (500, 0.9, 0.6), (1000, 0.5, 0.2)] {
+            let mut window = obs(EventType::Cough, t, confidence, false);
+            window.uncertainty = contested(margin);
+            s.observe(window);
+        }
+        let events = s.flush();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].uncertainty, contested(0.6));
     }
 
     #[test]

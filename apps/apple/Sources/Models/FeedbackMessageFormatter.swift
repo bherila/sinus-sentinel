@@ -1,8 +1,7 @@
 /// Which affordance produced an `AppleFeedbackResult` — used only to select
-/// the right message family below. Mirrors the three branches
-/// `apps/desktop/src/app.rs` already has (`report_false_positive`,
-/// `recharacterize`, `clear_flag`) plus a confirm family the desktop tray
-/// does not need yet, since it has no "already correct" affordance of its own.
+/// the right message family below. Mirrors
+/// `report_false_positive`, `confirm`, `recharacterize` and `clear_flag` in
+/// `apps/desktop/src/app.rs`.
 enum FeedbackAction {
     case report, confirm, correct, undo
 }
@@ -10,10 +9,9 @@ enum FeedbackAction {
 /// Turns one `AppleFeedbackResult`/`AppleBulkFeedbackResult` into the exact
 /// copy the History and Training panes show. Pure — no engine, no SwiftUI —
 /// so it can be shared by `HistoryModel`, `TrainingModel`, and their tests
-/// instead of each writing its own `switch`. The report/correct/undo strings
-/// must read identically to `apps/desktop/src/app.rs`'s
-/// `report_false_positive`/`recharacterize`/`clear_flag` (~lines 261-379), so
-/// a user running both shells on one machine sees the same wording.
+/// instead of each writing its own `switch`. The strings must read identically
+/// to those methods', so a user running both shells on one machine sees the
+/// same wording.
 enum FeedbackMessageFormatter {
     static func message(
         action: FeedbackAction,

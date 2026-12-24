@@ -378,11 +378,22 @@ pub struct DayBucket {
     pub counts: Vec<EventCount>,
 }
 
+/// An event the detector was unsure of and the user has not judged yet.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AppleReviewItem {
+    pub event: AppleEvent,
+    /// Why it is listed, e.g. "close call with sniffle".
+    pub explanation: String,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct HistorySnapshot {
     pub today: Vec<EventCount>,
     pub days: Vec<DayBucket>,
     pub recent_events: Vec<AppleEvent>,
+    /// The past week's events most worth reviewing, most uncertain first. Which
+    /// events qualify, and in what order, is `sinus_app::review`'s decision.
+    pub needs_review: Vec<AppleReviewItem>,
     pub congestion_score_per_monitored_hour: f64,
     /// Hours elapsed since local midnight, unclamped — so a UI can say "3.2
     /// monitored hours" next to the score instead of showing a rate with no
@@ -994,6 +1005,17 @@ impl AppleEngine {
                 )
             })
             .collect();
+        let needs_review = sinus_app::review::needs_review(&store, now)?
+            .into_iter()
+            .map(|item| AppleReviewItem {
+                explanation: item.explanation(),
+                event: AppleEvent::from_event_and_sync_status(
+                    item.stored.event,
+                    item.stored.synced,
+                    item.stored.confirmed,
+                ),
+            })
+            .collect();
         let monitored_hours = (now
             - sinus_app::state::local_midnight_at_offset(now, timezone_offset_minutes))
         .num_minutes() as f64
@@ -1009,6 +1031,7 @@ impl AppleEngine {
                 })
                 .collect(),
             recent_events,
+            needs_review,
             congestion_score_per_monitored_hour: sinus_app::state::congestion_score(
                 &today,
                 monitored_hours.max(0.1),
@@ -2066,6 +2089,65 @@ mod tests {
             )
             .unwrap();
         assert!(expired.recent_events.is_empty());
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn history_lists_uncertain_events_for_review_until_judged() {
+        use sinus_core::types::{DecisionUncertainty, RunnerUpClass, ScoreSource};
+        let (engine, dir) = temp_engine();
+        let now = Utc::now();
+        {
+            let store = engine.reader().unwrap();
+            for (uuid, margin) in [("clear", 0.9), ("contested", 0.05)] {
+                store
+                    .insert_event(&Event {
+                        uuid: uuid.to_string(),
+                        event_type: EventType::Cough,
+                        occurred_at: now - chrono::Duration::days(1),
+                        tz_offset_min: 0,
+                        duration_ms: 500,
+                        confidence: 0.95,
+                        burst_count: 1,
+                        peak_dbfs: None,
+                        mean_dbfs: None,
+                        noise_floor_dbfs: None,
+                        uncertainty: Some(DecisionUncertainty {
+                            win_source: ScoreSource::Native,
+                            runner_up: Some(RunnerUpClass::Event(EventType::Sniffle)),
+                            runner_up_score: Some(0.95 - margin),
+                            margin: Some(margin),
+                        }),
+                        model_version: "test@0".to_string(),
+                        source: Source::DesktopMac,
+                        device_id: "dev".to_string(),
+                        uploaded_at: None,
+                        deleted: false,
+                        false_positive_at: None,
+                        corrected_to: None,
+                        corrected_at: None,
+                        reject_count: 0,
+                        rejected_at: None,
+                    })
+                    .unwrap();
+            }
+        }
+        let needs_review = || {
+            engine
+                .history(7, now.timestamp_millis(), 0)
+                .unwrap()
+                .needs_review
+        };
+
+        let listed = needs_review();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].event.uuid, "contested");
+        assert_eq!(listed[0].explanation, "close call with sniffle");
+
+        engine.confirm_event("contested".to_string()).unwrap();
+        assert!(needs_review().is_empty());
 
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);

@@ -2754,6 +2754,69 @@ public func FfiConverterTypeAppleFeedbackResult_lower(_ value: AppleFeedbackResu
 
 
 /**
+ * An event the detector was unsure of and the user has not judged yet.
+ */
+public struct AppleReviewItem: Equatable, Hashable {
+    public let event: AppleEvent
+    /**
+     * Why it is listed, e.g. "close call with sniffle".
+     */
+    public let explanation: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(event: AppleEvent,
+        /**
+         * Why it is listed, e.g. "close call with sniffle".
+         */explanation: String) {
+        self.event = event
+        self.explanation = explanation
+    }
+
+
+
+
+}
+
+#if compiler(>=6)
+extension AppleReviewItem: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAppleReviewItem: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AppleReviewItem {
+        return
+            try AppleReviewItem(
+                event: FfiConverterTypeAppleEvent.read(from: &buf),
+                explanation: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: AppleReviewItem, into buf: inout [UInt8]) {
+        FfiConverterTypeAppleEvent.write(value.event, into: &buf)
+        FfiConverterString.write(value.explanation, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAppleReviewItem_lift(_ buf: RustBuffer) throws -> AppleReviewItem {
+    return try FfiConverterTypeAppleReviewItem.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAppleReviewItem_lower(_ value: AppleReviewItem) -> RustBuffer {
+    return FfiConverterTypeAppleReviewItem.lower(value)
+}
+
+
+/**
  * Positive-class progress after feedback was applied.
  */
 public struct AppleTrainingProgress: Equatable, Hashable {
@@ -3129,6 +3192,11 @@ public struct HistorySnapshot: Equatable, Hashable {
     public let today: [EventCount]
     public let days: [DayBucket]
     public let recentEvents: [AppleEvent]
+    /**
+     * The past week's events most worth reviewing, most uncertain first. Which
+     * events qualify, and in what order, is `sinus_app::review`'s decision.
+     */
+    public let needsReview: [AppleReviewItem]
     public let congestionScorePerMonitoredHour: Double
     /**
      * Hours elapsed since local midnight, unclamped — so a UI can say "3.2
@@ -3141,7 +3209,11 @@ public struct HistorySnapshot: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(today: [EventCount], days: [DayBucket], recentEvents: [AppleEvent], congestionScorePerMonitoredHour: Double,
+    public init(today: [EventCount], days: [DayBucket], recentEvents: [AppleEvent],
+        /**
+         * The past week's events most worth reviewing, most uncertain first. Which
+         * events qualify, and in what order, is `sinus_app::review`'s decision.
+         */needsReview: [AppleReviewItem], congestionScorePerMonitoredHour: Double,
         /**
          * Hours elapsed since local midnight, unclamped — so a UI can say "3.2
          * monitored hours" next to the score instead of showing a rate with no
@@ -3152,6 +3224,7 @@ public struct HistorySnapshot: Equatable, Hashable {
         self.today = today
         self.days = days
         self.recentEvents = recentEvents
+        self.needsReview = needsReview
         self.congestionScorePerMonitoredHour = congestionScorePerMonitoredHour
         self.monitoredHours = monitoredHours
     }
@@ -3175,6 +3248,7 @@ public struct FfiConverterTypeHistorySnapshot: FfiConverterRustBuffer {
                 today: FfiConverterSequenceTypeEventCount.read(from: &buf),
                 days: FfiConverterSequenceTypeDayBucket.read(from: &buf),
                 recentEvents: FfiConverterSequenceTypeAppleEvent.read(from: &buf),
+                needsReview: FfiConverterSequenceTypeAppleReviewItem.read(from: &buf),
                 congestionScorePerMonitoredHour: FfiConverterDouble.read(from: &buf),
                 monitoredHours: FfiConverterDouble.read(from: &buf)
         )
@@ -3184,6 +3258,7 @@ public struct FfiConverterTypeHistorySnapshot: FfiConverterRustBuffer {
         FfiConverterSequenceTypeEventCount.write(value.today, into: &buf)
         FfiConverterSequenceTypeDayBucket.write(value.days, into: &buf)
         FfiConverterSequenceTypeAppleEvent.write(value.recentEvents, into: &buf)
+        FfiConverterSequenceTypeAppleReviewItem.write(value.needsReview, into: &buf)
         FfiConverterDouble.write(value.congestionScorePerMonitoredHour, into: &buf)
         FfiConverterDouble.write(value.monitoredHours, into: &buf)
     }
@@ -5247,6 +5322,31 @@ fileprivate struct FfiConverterSequenceTypeAppleEvent: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeAppleEvent.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeAppleReviewItem: FfiConverterRustBuffer {
+    typealias SwiftType = [AppleReviewItem]
+
+    public static func write(_ value: [AppleReviewItem], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeAppleReviewItem.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [AppleReviewItem] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [AppleReviewItem]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeAppleReviewItem.read(from: &buf))
         }
         return seq
     }
