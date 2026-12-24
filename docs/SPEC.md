@@ -74,7 +74,7 @@ The always-on part (audio → gate → classifier → queue → sync) is a **pur
 - `tray-icon` + `winit` + `eframe`/`egui` + `egui_plot` — tray, event loop, settings/history window
 - `keyring` (OS keychain), `auto-launch` (login item / registry autostart), `notify-rust` (optional notifications)
 - Releases via `cargo-dist` (signed/notarized macOS bundle, Windows installer)
-- Model artifacts: YAMNet ONNX (~4 MB) + custom head (~100 KB), bundled in-app
+- Model artifacts: YAMNet ONNX (~4 MB) bundled in-app; trained head (33 KB, `model/head.json`) compiled into the core
 
 ---
 
@@ -126,6 +126,7 @@ Stages ①–⑦ live in `crates/core` (no UI imports) so they compile unchanged
 **Stage ③ — model inference.** YAMNet (AudioSet-pretrained, MobileNet-v1, ~3.7 M params) exported to ONNX, run with `ort` on CPU: ~2–5 ms per window on Apple Silicon, similar on modern x86. Two outputs per window: 521 AudioSet class scores *and* the 1024-d embedding. Phase A uses the scores directly (Cough, Throat clearing, Sniff, Sneeze, Speech); Phase B feeds the same embedding to the custom head (§5) in the same pass — one backbone run serves both.
 
 **Stage ④ — decision logic.**
+- The trained head (§5 Phase B-full) first corrects which native class YAMNet's score belongs to, or lowers it for a sound that is none of them.
 - Per-class calibrated thresholds θ_c (defaults set from the golden corpus, scaled by the user sensitivity slider).
 - Transient classes (`cough`, `sneeze`, `nose_blow`, `hawk`): a single window ≥ θ_c fires.
 - Weak/short classes (`sniffle`, `snort_suck`, `throat_clearing`): require score ≥ θ_c **coincident with** a gate-energy peak, which suppresses the classic false positive of breathy speech scoring low-grade "Sniff" for minutes.
@@ -216,8 +217,8 @@ and `win_source` say how contested the decision was in the window that supplied
 it. YAMNet scores and similarities to taught examples are different scales, so
 the runner-up is looked for on the scale the winner won on:
 
-- *Native win*: the highest other YAMNet score among the four native classes,
-  speech and breathing.
+- *Native win*: the highest other native score among the four native classes (as
+  the trained head shared it out, §5), speech and breathing.
 - *Prototype win*: the nearest other taught class with enough examples to fire.
   If there is none, the highest YAMNet score names the runner-up, but there is no
   margin.
@@ -289,10 +290,15 @@ The user **records their own examples** and the app recognizes those sounds late
 - **Personalization as a feature**: prototypes are of *your* sounds, so matching is biased toward you and against housemates/officemates polluting the log. (Honest limit: embeddings aren't a speaker-ID system — a very similar-sounding person can still match. §12.)
 - **Deliberate-vs-spontaneous caveat**: performed hawks differ acoustically from reflexive ones (well documented for voluntary vs. reflex cough). Enrollment **bootstraps**; the passive labeling loop below refines with real events. Expect to add a handful of organic examples in week one before precision settles.
 
-### Phase B-full (optional upgrade): fine-tuned head
-- When organic labeled clips accumulate (≥100–200/class), train a tiny MLP head (1024→128→7) on YAMNet embeddings offline (Python notebook in the repo); the app loads `head.onnx` and bumps `model_version`. Adopt it **only if** it beats the prototype matcher on the held-out set — for a single-user app, prototypes may simply remain sufficient.
+### Phase B-full: trained head
+- **What it is**: one linear layer (1024 → 5: the four native classes and `none`) on YAMNet's unit-length embedding, trained offline by `model/train_head.py` and evaluated in plain Rust (`crates/core/src/classify/head.rs`), so it behaves the same behind ONNX Runtime and Core ML. A small MLP was no better on held-out speakers. Data, licences and results: `model/README.md`.
+- **What it does**: YAMNet's scores say reliably *that* there was a cough, sneeze, sniff or throat clear, and poorly *which*. The highest of the four scores goes to the class the head finds likeliest; each other class gets that score × how much less likely it is. If `none` is likeliest, all four are scaled down that way, which is what keeps sighs, laughter and speech from firing. Speech and breathing scores stay YAMNet's own.
+- **Alone**: YAMNet gives many sniffs and throat clears next to nothing. For those two only, the head's log-odds over `none` × 0.25, at most 0.40, stands in when it is higher than YAMNet's score.
+- **What stays the same**: this happens before stage ④, so thresholds, sensitivity, enable flags, the energy-peak rule, the speech guard, personalized matches, vetoes and loudness ranking all apply as before. A native event's confidence is YAMNet's highest score for the window, less when the head leans to `none`, and at most 0.40 where the head speaks alone. So the 0.60 veto tier (above), the review rules (§6) and the PHR read it on the scale they did before. Its margin now says how clearly the head told the class from the next one. A class the user turned off does not come back under another name.
+- **When it applies**: only to a backbone whose version starts with `yamnet-`. The deterministic test backbone and the Swift preview runner are left alone.
+- **Next**: `nose_blow`, `hawk` and `snort_suck` have no openly licensed training data, so they stay with prototype matching. When organic labeled clips accumulate (≥100–200/class) they can become classes of the head, **only if** that beats the prototype matcher on held-out recordings.
 - **Labeling loop built into the app** (feeds both B-lite negatives/examples and the B-full training set): opt-in retention of gate-triggered 2 s clips **locally only**; history UI offers one-tap "was this a hawk / blow / suck / other / not-me?" labeling.
-- Every event records `model_version` (`yamnet+proto@N` for B-lite, where N counts enrollment revisions) so charts can be re-interpreted after recognizer changes.
+- Every event records `model_version`, the backbone plus the head when it applies (`yamnet-onnx+head@1`), so charts can be re-interpreted after recognizer changes. It is descriptive: nothing compares it. A Teach take records the backbone alone, because the head does not change embeddings: takes from before and after it match each other.
 
 ---
 
@@ -461,7 +467,7 @@ sinus-sentinel/
 │   └── cli/           # headless: run pipeline on wav files; bench; calibrate thresholds
 ├── apps/desktop/      # eframe app: tray-icon + winit + egui settings/history window
 ├── apps/mobile/       # M6; shell TBD per §10 (Tauri 2 / egui-android / Slint)
-├── model/             # yamnet.onnx, head.onnx, labels.json, training notebook
+├── model/             # yamnet.onnx, trained head + training script
 ├── testdata/          # golden WAV corpus (positives per class + hard negatives)
 ├── docs/SPEC.md       # this document, kept current
 └── .github/workflows/ # fmt+clippy+test+golden-corpus scorecard; cargo-dist releases
