@@ -20,7 +20,8 @@ use crate::types::{DecisionUncertainty, EventType, RunnerUpClass, ScoreSource};
 ///
 /// The margin is `hit.confidence - runner_up_score`. Rivals are compared as
 /// scored, before stage ④'s threshold, energy-peak, speech and enable guards, so
-/// a margin is negative when a guard held back a class that scored higher.
+/// a margin is negative when a guard held back a class that scored higher, or
+/// when loudness ranking preferred the winner over one.
 ///
 /// [`PrototypeMatcher::active_similarities`]: crate::classify::proto::PrototypeMatcher::active_similarities
 pub fn assess(

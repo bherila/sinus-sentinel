@@ -175,7 +175,8 @@ pub struct DecisionUncertainty {
     pub runner_up: Option<RunnerUpClass>,
     pub runner_up_score: Option<f32>,
     /// `confidence - runner_up_score`, only when both are on the `win_source`
-    /// scale. Negative when a guard held back a class that scored higher.
+    /// scale. Negative when a class that scored higher was held back by a guard
+    /// or outranked on loudness.
     pub margin: Option<f32>,
 }
 
@@ -243,8 +244,8 @@ pub struct Event {
 ///
 /// Deliberately separate from the peak/mean/floor on [`Event`], which describe
 /// the whole merged event: its loudest hop may belong to a different window
-/// than the one the classifier was most confident about. Diagnostic metadata
-/// only; nothing in the decision path reads it.
+/// than the one the classifier was most confident about. Only the
+/// disabled-by-default loudness ranking learns from it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowLoudness {
     /// Loudest 50 ms hop in the window, dBFS.

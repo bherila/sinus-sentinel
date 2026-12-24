@@ -119,39 +119,49 @@ impl DecisionEngine {
     /// Decide whether any class fires for this window; returns the highest-scoring
     /// qualifying class, or `None`.
     pub fn decide(&self, w: &WindowScores) -> Option<WindowHit> {
-        let speech_dominates = w.speech > self.config.speech_dominant;
-        let mut best: Option<WindowHit> = None;
+        // An explicit fold rather than `max_by`: on an exact tie the first
+        // candidate enumerated wins, and a NaN score never holds the lead.
+        self.eligible(w).fold(None, |best, hit| match best {
+            Some(b) if b.confidence >= hit.confidence => Some(b),
+            _ => Some(hit),
+        })
+    }
 
-        for (&et, &score) in &w.scores {
-            if !self.config.is_enabled(et) {
-                continue;
-            }
-            let thr = self.config.effective_threshold(et);
-            if score < thr {
-                continue;
-            }
-            // Weak/short classes need a coincident energy peak.
-            if et.is_weak() && !w.energy_peak {
-                continue;
-            }
-            // Speech guard: when speech dominates and out-scores the candidate,
-            // suppress it — except a very-high-confidence cough.
-            if speech_dominates && w.speech > self.config.speech_ratio * score {
-                let survives = et == EventType::Cough && score >= self.config.high_cough;
-                if !survives {
-                    continue;
-                }
-            }
-            let hit = WindowHit {
-                event_type: et,
-                confidence: score,
-            };
-            best = match best {
-                Some(b) if b.confidence >= hit.confidence => Some(b),
-                _ => Some(hit),
-            };
+    /// Every class that qualifies for this window on its own merits: enabled, at
+    /// or above its effective threshold, with an energy peak if it is weak, and
+    /// not suppressed by the speech guard. In no particular order.
+    ///
+    /// [`decide`](Self::decide) picks from exactly this set, so anything that
+    /// ranks these candidates differently still cannot admit a class the
+    /// thresholds or guards rejected.
+    pub fn eligible<'a>(&'a self, w: &'a WindowScores) -> impl Iterator<Item = WindowHit> + 'a {
+        w.scores
+            .iter()
+            .filter(|&(&et, &score)| self.qualifies(et, score, w))
+            .map(|(&event_type, &confidence)| WindowHit {
+                event_type,
+                confidence,
+            })
+    }
+
+    fn qualifies(&self, et: EventType, score: f32, w: &WindowScores) -> bool {
+        if !self.config.is_enabled(et) {
+            return false;
         }
-        best
+        if score < self.config.effective_threshold(et) {
+            return false;
+        }
+        // Weak/short classes need a coincident energy peak.
+        if et.is_weak() && !w.energy_peak {
+            return false;
+        }
+        // Speech guard: when speech dominates and out-scores the candidate,
+        // suppress it — except a very-high-confidence cough.
+        let speech_dominates = w.speech > self.config.speech_dominant;
+        if speech_dominates && w.speech > self.config.speech_ratio * score {
+            return et == EventType::Cough && score >= self.config.high_cough;
+        }
+        true
     }
 }
 
@@ -239,5 +249,187 @@ mod tests {
             false,
         );
         assert_eq!(eng.decide(&w).unwrap().event_type, EventType::Sneeze);
+    }
+
+    /// The decision logic exactly as it was before candidate enumeration was
+    /// split out of [`DecisionEngine::decide`]. Kept verbatim as the oracle for
+    /// the equivalence sweep below: do not "fix" or simplify it.
+    fn decide_before_refactor(config: &DecisionConfig, w: &WindowScores) -> Option<WindowHit> {
+        let speech_dominates = w.speech > config.speech_dominant;
+        let mut best: Option<WindowHit> = None;
+
+        for (&et, &score) in &w.scores {
+            if !config.is_enabled(et) {
+                continue;
+            }
+            let thr = config.effective_threshold(et);
+            if score < thr {
+                continue;
+            }
+            if et.is_weak() && !w.energy_peak {
+                continue;
+            }
+            if speech_dominates && w.speech > config.speech_ratio * score {
+                let survives = et == EventType::Cough && score >= config.high_cough;
+                if !survives {
+                    continue;
+                }
+            }
+            let hit = WindowHit {
+                event_type: et,
+                confidence: score,
+            };
+            best = match best {
+                Some(b) if b.confidence >= hit.confidence => Some(b),
+                _ => Some(hit),
+            };
+        }
+        best
+    }
+
+    /// Compare by bits, so NaN equals itself and 0.0 differs from -0.0.
+    fn bits(hit: Option<WindowHit>) -> Option<(EventType, u32)> {
+        hit.map(|h| (h.event_type, h.confidence.to_bits()))
+    }
+
+    /// SplitMix64: a deterministic input generator with no extra dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn unit(&mut self) -> f32 {
+            (self.next() >> 40) as f32 / (1u64 << 24) as f32
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    #[test]
+    fn enumerating_candidates_did_not_change_any_decision() {
+        let mut rng = Rng(24);
+        let (mut fired, mut quiet, mut contested, mut tied) = (0, 0, 0, 0);
+
+        for _ in 0..50_000 {
+            let mut config = DecisionConfig {
+                sensitivity: [0.0, 0.5, 1.0, rng.unit()][rng.below(4)],
+                ..Default::default()
+            };
+            for et in EventType::ALL {
+                match rng.below(12) {
+                    0 => {
+                        config.enabled.insert(et, false);
+                    }
+                    1 => {
+                        config.enabled.remove(&et);
+                    }
+                    2 => {
+                        config.thresholds.remove(&et);
+                    }
+                    3 => {
+                        config.thresholds.insert(et, rng.unit());
+                    }
+                    _ => {}
+                }
+            }
+
+            // Mix ordinary scores with the values comparisons get wrong: exact
+            // thresholds, the guard constants, ties and non-finite numbers.
+            let shared = rng.unit();
+            let mut map = HashMap::new();
+            for et in EventType::ALL {
+                let score = match rng.below(16) {
+                    0 => continue,
+                    1 => config.effective_threshold(et),
+                    2 => config.high_cough,
+                    3 | 4 => shared,
+                    5 => 0.0,
+                    6 if rng.below(8) == 0 => f32::NAN,
+                    7 if rng.below(8) == 0 => f32::INFINITY,
+                    _ => rng.unit(),
+                };
+                map.insert(et, score);
+            }
+            let speech = match rng.below(6) {
+                0 => 0.0,
+                1 => config.speech_dominant,
+                2 => config.speech_ratio * shared,
+                _ => rng.unit(),
+            };
+            let w = WindowScores {
+                scores: map,
+                speech,
+                energy_peak: rng.below(3) > 0,
+            };
+
+            // The same map instance on both sides, so exact ties (which follow
+            // the map's iteration order) are comparable too.
+            let expected = decide_before_refactor(&config, &w);
+            let engine = DecisionEngine::new(config);
+            assert_eq!(bits(engine.decide(&w)), bits(expected), "{w:?}");
+
+            let eligible: Vec<WindowHit> = engine.eligible(&w).collect();
+            assert_eq!(eligible.is_empty(), expected.is_none(), "{w:?}");
+            // A class is enumerated exactly when the old logic would have fired
+            // it had it been the only class in the window.
+            for (&et, &score) in &w.scores {
+                let alone = WindowScores {
+                    scores: HashMap::from([(et, score)]),
+                    ..w.clone()
+                };
+                let fires_alone = decide_before_refactor(&engine.config, &alone).is_some();
+                let enumerated = eligible.iter().any(|hit| hit.event_type == et);
+                assert_eq!(enumerated, fires_alone, "{et:?} in {w:?}");
+            }
+
+            match expected {
+                Some(_) => fired += 1,
+                None => quiet += 1,
+            }
+            contested += usize::from(eligible.len() > 1);
+            tied += usize::from(expected.is_some_and(|best| {
+                eligible
+                    .iter()
+                    .filter(|hit| hit.confidence == best.confidence)
+                    .count()
+                    > 1
+            }));
+        }
+
+        // The sweep is only evidence if it reached each interesting case often.
+        for (case, count) in [
+            ("fired", fired),
+            ("quiet", quiet),
+            ("contested", contested),
+            ("tied", tied),
+        ] {
+            assert!(count > 1_000, "only {count} {case} windows");
+        }
+    }
+
+    #[test]
+    fn enumerates_every_qualifying_class_and_no_others() {
+        let eng = DecisionEngine::default();
+        let w = scores(
+            &[
+                (EventType::Cough, 0.6),
+                (EventType::Sneeze, 0.9),
+                (EventType::ThroatClearing, 0.29), // below its threshold
+                (EventType::Sniffle, 0.7),         // weak, and there is no peak
+            ],
+            0.0,
+            false,
+        );
+        let mut classes: Vec<&str> = eng.eligible(&w).map(|h| h.event_type.as_str()).collect();
+        classes.sort_unstable();
+        assert_eq!(classes, ["cough", "sneeze"]);
     }
 }
