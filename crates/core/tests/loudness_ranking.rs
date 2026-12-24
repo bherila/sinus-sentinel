@@ -52,7 +52,6 @@ fn profiles(levels: &[(EventType, f32)]) -> LoudnessProfiles {
                 class,
                 peak_snr_db: Some(db),
                 capture_device_id: Some(HERE.to_string()),
-                is_negative: false,
             })
         })
         .collect();
@@ -513,6 +512,17 @@ fn off_is_bit_for_bit_the_previous_pipeline_and_on_only_reorders() {
 // ---------------------------------------------------------------------------
 // One property at a time
 // ---------------------------------------------------------------------------
+
+#[test]
+fn every_shipped_configuration_leaves_ranking_off() {
+    for cfg in [
+        PipelineConfig::batch(),
+        PipelineConfig::passive_live_monitoring(),
+        PipelineConfig::user_initiated_live_monitoring(),
+    ] {
+        assert!(!cfg.loudness.enabled);
+    }
+}
 
 /// Two native candidates 0.02 apart, where the user's sneezes are as loud as the
 /// test sound and their coughs are nothing like it.

@@ -70,7 +70,7 @@ impl LoudnessConfig {
     }
 }
 
-/// The loudness of one enrolled example, as recorded.
+/// The loudness of one positive example, as recorded.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoudnessSample {
     pub class: EventType,
@@ -78,7 +78,6 @@ pub struct LoudnessSample {
     pub peak_snr_db: Option<f32>,
     /// Install that captured the example. `None` when unknown.
     pub capture_device_id: Option<String>,
-    pub is_negative: bool,
 }
 
 /// How loud one class usually is on this device. Median and median absolute
@@ -95,7 +94,7 @@ pub struct LoudnessProfile {
 pub struct LoudnessProfiles(Vec<(EventType, LoudnessProfile)>);
 
 impl LoudnessProfiles {
-    /// Build from positive examples captured on `current_device_id`. Examples
+    /// Build from the examples captured on `current_device_id`. Examples
     /// from other devices or of unknown origin, and those with no usable level,
     /// are ignored; a class left with fewer than [`MIN_POSITIVE_EXAMPLES`] gets
     /// no profile.
@@ -106,7 +105,7 @@ impl LoudnessProfiles {
                 .filter_map(|class| {
                     let levels: Vec<f32> = samples
                         .iter()
-                        .filter(|s| s.class == class && !s.is_negative)
+                        .filter(|s| s.class == class)
                         .filter(|s| s.capture_device_id.as_deref() == Some(current_device_id))
                         .filter_map(|s| s.peak_snr_db)
                         .filter(|db| db.is_finite())
@@ -294,7 +293,6 @@ mod tests {
             class,
             peak_snr_db: Some(peak_snr_db),
             capture_device_id: Some(HERE.to_string()),
-            is_negative: false,
         }
     }
 
@@ -384,16 +382,11 @@ mod tests {
     }
 
     #[test]
-    fn only_positive_examples_from_this_device_count() {
+    fn only_examples_from_this_device_count() {
         let mut all = samples(Cough, &[30.0, 31.0]);
-        for (device, is_negative) in [
-            (Some("other-device"), false),
-            (None, false),
-            (Some(HERE), true),
-        ] {
+        for device in [Some("other-device"), None] {
             all.extend((0..5).map(|_| LoudnessSample {
                 capture_device_id: device.map(str::to_string),
-                is_negative,
                 ..sample(Cough, 60.0)
             }));
         }

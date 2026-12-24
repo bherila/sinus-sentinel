@@ -14,7 +14,7 @@ use std::process::ExitCode;
 
 use sinus_core::audio::{write_wav_16k_mono, AudioSource, BufferedAudioSource};
 use sinus_core::classify::embed::{BandHeuristicEmbedder, Embedder, WindowFeatures};
-use sinus_core::classify::loudness::LoudnessRanking;
+use sinus_core::classify::loudness::{LoudnessProfiles, LoudnessRanking};
 use sinus_core::classify::proto::PrototypeMatcher;
 use sinus_core::gate::GateConfig;
 use sinus_core::mel::{loudest_patch, MelPatch};
@@ -139,11 +139,22 @@ fn build_pipeline(
         let store = Store::open(path).map_err(|e| format!("open enrollments {path:?}: {e}"))?;
         let enrollments = store.classifier_enrollments().map_err(|e| e.to_string())?;
         if !enrollments.is_empty() {
-            pipeline = pipeline.with_prototypes(PrototypeMatcher::from_enrollments(
-                &enrollments,
-                PROTOTYPE_SIM_THRESHOLD,
-                PROTOTYPE_NEGATIVE_MARGIN,
-            ));
+            // The device the database belongs to, not the one replaying it.
+            let device_id = store.setting_get("device_id").map_err(|e| e.to_string())?;
+            let samples = store
+                .classifier_loudness_samples()
+                .map_err(|e| e.to_string())?;
+            let loudness = device_id.map_or_else(LoudnessProfiles::default, |id| {
+                LoudnessProfiles::from_samples(&samples, &id)
+            });
+            pipeline = pipeline.with_prototypes(
+                PrototypeMatcher::from_enrollments(
+                    &enrollments,
+                    PROTOTYPE_SIM_THRESHOLD,
+                    PROTOTYPE_NEGATIVE_MARGIN,
+                )
+                .with_loudness_profiles(loudness),
+            );
         }
     }
     Ok(pipeline)

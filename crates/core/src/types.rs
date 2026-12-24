@@ -171,8 +171,8 @@ pub struct Event {
 ///
 /// Deliberately separate from the peak/mean/floor on [`Event`], which describe
 /// the whole merged event: its loudest hop may belong to a different window
-/// than the one the classifier was most confident about. Diagnostic metadata
-/// only; nothing in the decision path reads it.
+/// than the one the classifier was most confident about. Only the
+/// disabled-by-default loudness ranking learns from it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowLoudness {
     /// Loudest 50 ms hop in the window, dBFS.
