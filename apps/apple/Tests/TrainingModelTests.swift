@@ -11,9 +11,17 @@ private final class MockTrainingEngine: TrainingEngineProtocol, @unchecked Senda
     func training() throws -> TrainingSnapshot { trainingSnapshot }
     func beginTeachTake() throws {}
     func cancelTeachTake() throws {}
-    func enrollTake(eventType: AppleEventType, samples: [Float]) throws -> TeachResult {
-        TeachResult(eventType: eventType, examples: 1, similarity: 0.9, separation: 0.5, peakDbfs: nil, good: true)
+    func enrollTake(eventType: AppleEventType, samples: [Float]) throws -> TeachOutcome {
+        .saved(result: makeResult(eventType: eventType, examples: 1))
     }
+    var resolveResult: Result<TeachResult, Error> = .success(makeResult(examples: 1))
+    private(set) var choices: [DuplicateChoice] = []
+    private(set) var discardCount = 0
+    func resolveDuplicateTake(choice: DuplicateChoice) throws -> TeachResult {
+        choices.append(choice)
+        return try resolveResult.get()
+    }
+    func discardDuplicateTake() throws { discardCount += 1 }
     func deleteTake(id: Int64) throws -> UInt32 { 0 }
     func deleteClassTraining(eventType: AppleEventType) throws -> UInt32 { 0 }
     func deleteLearnedSuppressions() throws -> UInt32 { 0 }
@@ -21,6 +29,16 @@ private final class MockTrainingEngine: TrainingEngineProtocol, @unchecked Senda
     func removeTrainingGroup(groupId: String) throws -> AppleBulkFeedbackResult { try bulkResult.get() }
     func removeAllFeedbackTraining() throws -> AppleBulkFeedbackResult { try bulkResult.get() }
 }
+
+private func makeResult(
+    eventType: AppleEventType = .cough,
+    examples: UInt32,
+    note: String? = nil
+) -> TeachResult {
+    TeachResult(eventType: eventType, examples: examples, similarity: 0.92, separation: 0.4, peakDbfs: nil, good: true, note: note)
+}
+
+private struct StoreFailure: Error {}
 
 /// `AudioMonitoringService` only needs *some* `AppleEngine` to store — it
 /// never calls into it unless a take is actually recording, which these
@@ -52,11 +70,45 @@ func testTrainingModel() {
         var changedCount = 0
         model.onTrainingChanged = { changedCount += 1 }
 
-        let result = TeachResult(eventType: .cough, examples: 3, similarity: 0.92, separation: 0.4, peakDbfs: nil, good: true)
-        model.handleSaved(result)
+        model.handleSaved(makeResult(examples: 3))
 
         expect(changedCount == 1, "handleSaved calls onTrainingChanged")
         expect(model.message?.contains("Saved Cough sample #3") == true, "handleSaved message names the class and take count")
+    }
+
+    // A near-duplicate is asked about: nothing changes until it is answered.
+    do {
+        let engine = MockTrainingEngine()
+        let model = TrainingModel()
+        model.attach(engine: engine, audio: makeFakeAudio(), modelReady: true)
+        var changedCount = 0
+        model.onTrainingChanged = { changedCount += 1 }
+        let duplicate = DuplicateTake(eventType: .cough, question: "Keep it?", earlierCreatedAt: "now", similarity: 0.99)
+
+        model.handleDuplicate(duplicate)
+        expect(model.duplicate == duplicate && model.phase == .duplicate, "handleDuplicate asks")
+        expect(changedCount == 0, "handleDuplicate does not request a sync")
+
+        model.discardDuplicate()
+        expect(model.duplicate == nil && model.phase == .idle, "discardDuplicate withdraws the question")
+        expect(engine.discardCount == 1 && engine.choices.isEmpty, "discardDuplicate saves nothing")
+        expect(changedCount == 0, "discardDuplicate does not request a sync")
+
+        model.handleDuplicate(duplicate)
+        engine.resolveResult = .failure(StoreFailure())
+        model.resolveDuplicate(.keepBoth)
+        expect(model.duplicate == duplicate, "a failed answer can be given again")
+        expect(changedCount == 0, "a failed answer does not request a sync")
+
+        engine.resolveResult = .success(makeResult(examples: 2, note: "It replaced the earlier take."))
+        model.resolveDuplicate(.replace)
+        expect(engine.choices == [.keepBoth, .replace], "resolveDuplicate passes the choice on")
+        expect(model.duplicate == nil && model.phase == .saved, "resolveDuplicate closes the question")
+        expect(model.message?.hasSuffix("good. It replaced the earlier take.") == true, "the saved message carries the note")
+        expect(changedCount == 1, "resolveDuplicate requests a sync")
+
+        model.resolveDuplicate(.replace)
+        expect(engine.choices.count == 2, "a question is answered once")
     }
 
     // removeTrainingGroup only requests a sync when the result says one is required.

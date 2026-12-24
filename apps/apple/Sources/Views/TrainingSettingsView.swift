@@ -28,7 +28,7 @@ struct TrainingSettingsView: View {
         Form {
             Section {
                 Text("Teach your own sounds. Raw audio is discarded; only an embedding is saved — and synced to the PHR, if connected, so other machines inherit your training.")
-                Text("Record one clear sound after the short get-ready countdown. Add 3–5 varied takes per class.")
+                Text("Record one clear sound after the short get-ready countdown. Add 3–5 varied takes per class; nearly identical takes count as one.")
             }
             .font(.footnote)
             .foregroundStyle(.secondary)
@@ -45,6 +45,10 @@ struct TrainingSettingsView: View {
                             pendingDeletion = .classAll(classTraining.eventType)
                         }
                         .disabled(busy || classTraining.takes.isEmpty)
+                    }
+
+                    if let duplicate = training.duplicate, duplicate.eventType == classTraining.eventType {
+                        duplicateQuestion(duplicate)
                     }
 
                     ForEach(Array(classTraining.takes.enumerated()), id: \.element.id) { index, take in
@@ -156,6 +160,24 @@ struct TrainingSettingsView: View {
         } message: { _ in
             Text("Only local embeddings and their metadata will be removed; event history is unchanged.")
         }
+    }
+
+    /// Inline rather than a dialog: leaving the pane must not count as an answer.
+    @ViewBuilder
+    private func duplicateQuestion(_ duplicate: DuplicateTake) -> some View {
+        VStack(alignment: .leading) {
+            Text(duplicate.question)
+            Text("Earlier take: \(formattedTakeTime(duplicate.earlierCreatedAt))")
+                .foregroundStyle(.secondary)
+            HStack {
+                Button("Keep both") { training.resolveDuplicate(.keepBoth) }
+                Button("Replace earlier take") { training.resolveDuplicate(.replace) }
+                Button("Discard this take") { training.discardDuplicate() }
+            }
+            // Without a style, a row in a Form triggers all its buttons at once.
+            .buttonStyle(.bordered)
+        }
+        .font(.footnote)
     }
 
     private var feedbackColor: Color {

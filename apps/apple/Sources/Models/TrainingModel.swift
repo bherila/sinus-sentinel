@@ -5,8 +5,9 @@ import SinusAppleFFI
 /// Mirrors `TeachState` in `apps/desktop/src/shared.rs`. `.idle` is "nothing
 /// going on"; the countdown is its own phase, distinct from `.recording`,
 /// because the pane has to say "get ready" before it can say "make the sound".
+/// `.duplicate` waits for the user to answer `TrainingModel.duplicate`.
 enum TeachPhase {
-    case idle, armed, recording, saved, failed
+    case idle, armed, recording, duplicate, saved, failed
 }
 
 /// Settings › Training. Mirrors the desktop tray's Teach mode section
@@ -19,6 +20,10 @@ final class TrainingModel {
     private(set) var phase: TeachPhase = .idle
     private(set) var recordingClass: AppleEventType?
     private(set) var message: String?
+    /// A take that nearly repeats an earlier one, waiting for the user to keep
+    /// both, replace the earlier one or discard it. The engine holds it in memory
+    /// only: leaving the question unanswered and quitting saves nothing.
+    private(set) var duplicate: DuplicateTake?
     /// Whether a compiled Core ML model was found — see `EngineHost.modelRunner()`.
     /// Exposed (not just used internally) so the pane can show the same "model
     /// missing" warning the desktop renders.
@@ -73,6 +78,8 @@ final class TrainingModel {
             return
         }
 
+        // `beginTeachTake` discarded any take still waiting for an answer.
+        duplicate = nil
         phase = .armed
         recordingClass = eventType
         message = "Get ready — \(eventType.displayName) recording starts in about one second…"
@@ -109,6 +116,26 @@ final class TrainingModel {
         phase = .idle
         recordingClass = nil
         message = nil
+    }
+
+    /// Save the near-duplicate take the user was asked about. The question stays
+    /// up if that fails, so it can be answered again.
+    func resolveDuplicate(_ choice: DuplicateChoice) {
+        guard let engine, duplicate != nil else { return }
+        do {
+            handleSaved(try engine.resolveDuplicateTake(choice: choice))
+        } catch {
+            message = "Could not update training: \(error.localizedDescription)"
+        }
+    }
+
+    func discardDuplicate() {
+        guard let engine, duplicate != nil else { return }
+        try? engine.discardDuplicateTake()
+        duplicate = nil
+        phase = .idle
+        recordingClass = nil
+        message = "Discarded the take. Your training is unchanged."
     }
 
     func deleteTake(id: Int64) {
@@ -152,6 +179,8 @@ final class TrainingModel {
     }
 
     private func reportDeletion(_ deleted: UInt32, noun: String) {
+        // The engine withdraws a waiting near-duplicate along with a deletion.
+        duplicate = nil
         phase = .idle
         recordingClass = nil
         message = "Removed \(deleted) \(noun)\(deleted == 1 ? "" : "s"). Detection updated immediately."
@@ -202,8 +231,12 @@ final class TrainingModel {
         // detached task.
         Task.detached { [weak self] in
             do {
-                let result = try engine.enrollTake(eventType: eventType, samples: samples)
-                await self?.handleSaved(result)
+                switch try engine.enrollTake(eventType: eventType, samples: samples) {
+                case .saved(let result):
+                    await self?.handleSaved(result)
+                case .nearDuplicate(let duplicate):
+                    await self?.handleDuplicate(duplicate)
+                }
             } catch {
                 await self?.handleFailed(eventType: eventType, error: error)
             }
@@ -214,6 +247,7 @@ final class TrainingModel {
     /// `recordTake` → `TakeRecorder` → `finishTake` pipeline, which needs a
     /// live microphone.
     func handleSaved(_ result: TeachResult) {
+        duplicate = nil
         phase = .saved
         recordingClass = result.eventType
         let className = result.eventType.displayName
@@ -223,11 +257,23 @@ final class TrainingModel {
             let verdict = result.good ? "good" : "keep adding varied samples"
             message = "Saved \(className) sample #\(result.examples) — repeat similarity \(String(format: "%.2f", result.similarity)), class separation \(String(format: "%+.2f", result.separation)): \(verdict)."
         }
+        if let note = result.note {
+            message = [message, note].compactMap { $0 }.joined(separator: " ")
+        }
         refresh()
         // A new take is a durable outbound change — the PHR does not have it
         // yet, and, unlike a delete, there is no future pull that would
         // reintroduce it locally if the sync never happens.
         onTrainingChanged()
+    }
+
+    /// Nothing was stored, so there is nothing to refresh or sync yet. Not
+    /// `private` for the same reason as `handleSaved`.
+    func handleDuplicate(_ duplicate: DuplicateTake) {
+        self.duplicate = duplicate
+        phase = .duplicate
+        recordingClass = duplicate.eventType
+        message = nil
     }
 
     private func handleFailed(eventType: AppleEventType, error: Error) {
