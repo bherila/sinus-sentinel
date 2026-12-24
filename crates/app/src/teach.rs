@@ -118,7 +118,12 @@ impl TeachResult {
 ///
 /// `room_floor_dbfs` must be the adaptive floor from *before* the take: a sound
 /// held for the whole three seconds can itself be adopted as the room, which
+<<<<<<< HEAD
 /// would make a loud take look quiet. Loudness does not influence scoring.
+=======
+/// would make a loud take look quiet. Loudness is recorded for diagnostics only
+/// and does not influence scoring.
+>>>>>>> origin/main
 pub fn enroll_take<E: Embedder>(
     store: &Store,
     pipeline: &StreamingPipeline<E>,

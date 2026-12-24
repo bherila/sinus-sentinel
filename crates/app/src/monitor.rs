@@ -567,6 +567,7 @@ mod tests {
         assert_eq!(feedback.noise_floor_dbfs, Some(loudness.noise_floor_dbfs));
     }
 
+<<<<<<< HEAD
     /// Takes recorded here teach this machine a loudness profile; the same rows
     /// read on another machine do not.
     #[test]
@@ -604,6 +605,8 @@ mod tests {
         assert_eq!(profile(engine.store()), None);
     }
 
+=======
+>>>>>>> origin/main
     /// A sound held for the whole take gets adopted as the room by the time the
     /// take ends; the recorded SNR must still use the floor from before it.
     #[test]

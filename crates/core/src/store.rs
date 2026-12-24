@@ -2481,6 +2481,7 @@ mod tests {
         assert_eq!(stored.peak_dbfs, event.peak_dbfs);
     }
 
+<<<<<<< HEAD
     /// The loudness samples cover exactly the matcher's positives, each with its
     /// own window's level and device, and nothing filled in where none is known.
     #[test]
@@ -2556,6 +2557,8 @@ mod tests {
         assert_eq!(samples.len(), positives);
     }
 
+=======
+>>>>>>> origin/main
     /// Rows from before migration 12 gain no invented levels, and remain fully
     /// usable for feedback even though their event has event-wide levels.
     #[test]
