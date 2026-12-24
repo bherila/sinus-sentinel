@@ -18,11 +18,22 @@ pub const MIN_POSITIVE_EXAMPLES: usize = 3;
 /// along every path including the native YAMNet one, not just personalized
 /// prototypes. Deliberately tighter than the personalized accept threshold so
 /// one report suppresses near-repeats of the same sound without swallowing
-/// genuinely different events.
+/// genuinely different events. See [`PrototypeMatcher::vetoes`] for what spares a
+/// window this close.
 ///
 /// Which negatives apply depends on how they were enrolled — see
 /// [`Enrollment::negative_scoped`].
 pub const NEGATIVE_VETO_THRESHOLD: f32 = 0.80;
+
+/// The similarity it takes instead to veto a detection scoring at least
+/// [`CONFIDENT_DETECTION`]. Different people's coughs, sneezes, laughs and sighs
+/// are often 0.80 to 0.90 alike, so at the lower threshold a handful of reports
+/// silences most clear coughs and sneezes too. False alarms score lower, so most
+/// repeats of one still meet the lower threshold.
+pub const CONFIDENT_NEGATIVE_VETO_THRESHOLD: f32 = 0.90;
+
+/// The confidence from which [`CONFIDENT_NEGATIVE_VETO_THRESHOLD`] applies.
+pub const CONFIDENT_DETECTION: f32 = 0.60;
 
 /// L2-normalize a vector (returns zeros if the input is all-zero).
 pub(crate) fn normalize(v: &[f32]) -> Vec<f32> {
@@ -186,12 +197,7 @@ impl PrototypeMatcher {
         self.prototypes
             .iter()
             .map(|prototype| {
-                let similarity = self
-                    .positives
-                    .iter()
-                    .filter(|(class, _)| *class == prototype.class)
-                    .map(|(_, example)| cosine(example, embedding))
-                    .fold(-1.0f32, f32::max);
+                let similarity = self.nearest_positive(embedding, prototype.class);
                 (prototype.class, similarity)
             })
             .collect()
@@ -220,10 +226,42 @@ impl PrototypeMatcher {
             .fold(-1.0f32, f32::max)
     }
 
+    /// Cosine similarity to the nearest positive example of `class`, whether or
+    /// not the class has enough of them to fire. −1 if it has none.
+    fn nearest_positive(&self, embedding: &[f32], class: EventType) -> f32 {
+        self.positives
+            .iter()
+            .filter(|(positive, _)| *positive == class)
+            .map(|(_, example)| cosine(example, embedding))
+            .fold(-1.0f32, f32::max)
+    }
+
     /// Whether a window is close enough to a false positive reported *for this
     /// class* that it may not fire — along any path, native or personalized.
-    pub fn vetoes(&self, embedding: &[f32], class: EventType) -> bool {
-        self.nearest_negative(embedding, class) >= NEGATIVE_VETO_THRESHOLD
+    /// `confidence` is the score it would fire with.
+    ///
+    /// A window nearer to something the user confirmed or taught as this class
+    /// than to anything they reported is spared.
+    ///
+    /// - One example is enough. The window has already qualified on its own; the
+    ///   example only has to say the report was about something else.
+    /// - The example must be of *this* class. A correction stores the same
+    ///   embedding as a negative for the wrong label and a positive for the right
+    ///   one, and the latter must not revive the former.
+    /// - It must be strictly nearer, so the reported sound itself stays vetoed
+    ///   even if it was also confirmed.
+    ///
+    /// A match that clears its own gates beats its nearest negative by
+    /// `negative_margin`, so it is always spared: [`best_match`](Self::best_match)
+    /// never proposes what this then refuses.
+    pub fn vetoes(&self, embedding: &[f32], class: EventType, confidence: f32) -> bool {
+        let threshold = if confidence >= CONFIDENT_DETECTION {
+            CONFIDENT_NEGATIVE_VETO_THRESHOLD
+        } else {
+            NEGATIVE_VETO_THRESHOLD
+        };
+        let negative = self.nearest_negative(embedding, class);
+        negative >= threshold && self.nearest_positive(embedding, class) <= negative
     }
 
     /// Whether a class clears the similarity threshold and beats its nearest
@@ -371,12 +409,12 @@ mod tests {
     fn veto_fires_only_near_a_negative() {
         let m = matcher();
         // Nearly identical to the negative enrolled against Hawk → vetoed.
-        assert!(m.vetoes(&emb([0.0, 0.0, 0.05, 1.0]), EventType::Hawk));
+        assert!(m.vetoes(&emb([0.0, 0.0, 0.05, 1.0]), EventType::Hawk, 0.99));
         // Similar-ish but below the veto threshold → not vetoed.
-        assert!(!m.vetoes(&emb([1.0, 0.0, 0.0, 0.6]), EventType::Hawk));
+        assert!(!m.vetoes(&emb([1.0, 0.0, 0.0, 0.6]), EventType::Hawk, 0.99));
         // No negatives enrolled → never vetoes.
         let no_neg = PrototypeMatcher::from_enrollments(&[], 0.6, 0.1);
-        assert!(!no_neg.vetoes(&emb([0.0, 0.0, 0.0, 1.0]), EventType::Hawk));
+        assert!(!no_neg.vetoes(&emb([0.0, 0.0, 0.0, 1.0]), EventType::Hawk, 0.99));
     }
 
     /// A plain false-positive report is unscoped: it suppresses the sound under
@@ -387,12 +425,12 @@ mod tests {
         let m = matcher();
         let probe = emb([0.0, 0.0, 0.05, 1.0]);
 
-        assert!(m.vetoes(&probe, EventType::Hawk));
+        assert!(m.vetoes(&probe, EventType::Hawk, 0.99));
         assert!(
-            m.vetoes(&probe, EventType::NoseBlow),
+            m.vetoes(&probe, EventType::NoseBlow, 0.99),
             "an unscoped report must not be dodged by re-firing under another label"
         );
-        assert!(m.vetoes(&probe, EventType::Cough));
+        assert!(m.vetoes(&probe, EventType::Cough, 0.99));
     }
 
     /// The negative half of a *correction* is scoped, because a positive for the
@@ -412,9 +450,9 @@ mod tests {
             0.1,
         );
 
-        assert!(m.vetoes(&sound, EventType::Hawk));
+        assert!(m.vetoes(&sound, EventType::Hawk, 0.99));
         assert!(
-            !m.vetoes(&sound, EventType::NoseBlow),
+            !m.vetoes(&sound, EventType::NoseBlow, 0.99),
             "the corrected class must remain free to fire"
         );
     }
@@ -445,9 +483,12 @@ mod tests {
 
         let m = PrototypeMatcher::from_enrollments(&enrollments, 0.65, 0.05);
 
-        assert!(m.vetoes(&sound, EventType::Cough), "wrong label suppressed");
         assert!(
-            !m.vetoes(&sound, EventType::NoseBlow),
+            m.vetoes(&sound, EventType::Cough, 0.99),
+            "wrong label suppressed"
+        );
+        assert!(
+            !m.vetoes(&sound, EventType::NoseBlow, 0.99),
             "corrected label must survive"
         );
         assert_eq!(
@@ -455,6 +496,130 @@ mod tests {
             Some(EventType::NoseBlow),
             "the corrected class must still be matchable"
         );
+    }
+
+    /// Example whose cosine to the probe `[1, 0, 0]` is `similarity`.
+    fn at(class: EventType, similarity: f32, is_negative: bool, scoped: bool) -> Enrollment {
+        // Positives and negatives lie on different axes away from the probe.
+        let off = (1.0 - similarity * similarity).sqrt();
+        Enrollment {
+            class,
+            embedding: match is_negative {
+                true => vec![similarity, off, 0.0],
+                false => vec![similarity, 0.0, off],
+            },
+            is_negative,
+            negative_scoped: scoped,
+        }
+    }
+
+    const PROBE: [f32; 3] = [1.0, 0.0, 0.0];
+
+    fn vetoed(enrollments: &[Enrollment], class: EventType, confidence: f32) -> bool {
+        PrototypeMatcher::from_enrollments(enrollments, 0.65, 0.05)
+            .vetoes(&PROBE, class, confidence)
+    }
+
+    /// With nothing confirmed, how sure the detection is decides how close a
+    /// report has to be.
+    #[test]
+    fn a_confident_detection_needs_a_closer_report() {
+        let report = |similarity| [at(EventType::Cough, similarity, true, false)];
+        for (similarity, confidence, expected) in [
+            (0.79, 0.35, false),
+            (0.81, 0.35, true),
+            (0.81, 0.59, true),
+            (0.81, 0.60, false),
+            (0.89, 0.95, false),
+            (0.91, 0.95, true),
+            (1.00, 1.00, true),
+        ] {
+            assert_eq!(
+                vetoed(&report(similarity), EventType::Cough, confidence),
+                expected,
+                "{similarity} at {confidence}"
+            );
+        }
+    }
+
+    /// One confirmed example, too few for the class to match on its own, spares
+    /// what it is nearer to than the report is, and nothing else.
+    #[test]
+    fn a_nearer_positive_of_the_class_spares_a_window() {
+        let with = |positive| {
+            [
+                at(EventType::Cough, 0.92, true, false),
+                at(EventType::Cough, positive, false, false),
+            ]
+        };
+        for confidence in [0.35, 0.95] {
+            assert!(!vetoed(&with(0.94), EventType::Cough, confidence));
+            assert!(vetoed(&with(0.90), EventType::Cough, confidence));
+        }
+        assert!(
+            vetoed(&with(0.94), EventType::Sneeze, 0.95),
+            "a confirmed cough says nothing about a sneeze"
+        );
+    }
+
+    /// A sound both confirmed and reported, say on two devices, stays silent.
+    #[test]
+    fn a_report_of_the_very_same_sound_beats_its_confirmation() {
+        let same = [
+            at(EventType::Cough, 1.0, true, false),
+            at(EventType::Cough, 1.0, false, false),
+        ];
+        assert!(vetoed(&same, EventType::Cough, 0.99));
+    }
+
+    /// The positive half of a correction carries the embedding of the negative
+    /// half. It must not bring the wrong label back, for that sound or a near
+    /// repeat, while a real example of the wrong class still can.
+    #[test]
+    fn a_correction_does_not_undo_itself() {
+        let correction = |similarity| {
+            let positive = Enrollment {
+                class: EventType::ThroatClearing,
+                is_negative: false,
+                ..at(EventType::Cough, similarity, true, true)
+            };
+            vec![at(EventType::Cough, similarity, true, true), positive]
+        };
+        for similarity in [0.92, 1.0] {
+            let mut enrolled = correction(similarity);
+            assert!(vetoed(&enrolled, EventType::Cough, 0.95));
+            assert!(!vetoed(&enrolled, EventType::ThroatClearing, 0.95));
+            enrolled.push(at(EventType::Cough, 0.95, false, false));
+            assert_eq!(vetoed(&enrolled, EventType::Cough, 0.95), similarity > 0.95);
+        }
+    }
+
+    /// The matcher's own negative gate and the veto agree: what one proposes the
+    /// other never refuses, at any distance and confidence.
+    #[test]
+    fn a_match_that_clears_its_own_gates_is_never_vetoed() {
+        let (mut matched, mut near_a_report) = (0, 0);
+        for positive in (60..=100).map(|p| p as f32 / 100.0) {
+            for negative in (60..=100).map(|n| n as f32 / 100.0) {
+                for scoped in [false, true] {
+                    let mut enrolled = vec![at(EventType::Hawk, negative, true, scoped)];
+                    enrolled.extend(vec![
+                        at(EventType::Hawk, positive, false, false);
+                        MIN_POSITIVE_EXAMPLES
+                    ]);
+                    let m = PrototypeMatcher::from_enrollments(&enrolled, 0.65, 0.05);
+                    for (class, similarity) in m.qualifying_matches(&PROBE) {
+                        matched += 1;
+                        near_a_report += usize::from(negative >= NEGATIVE_VETO_THRESHOLD);
+                        assert!(
+                            !m.vetoes(&PROBE, class, similarity),
+                            "positive {positive}, negative {negative}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(matched > 1_000 && near_a_report > 100);
     }
 
     #[test]
