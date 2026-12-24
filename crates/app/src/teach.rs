@@ -168,6 +168,9 @@ pub struct PendingTake {
     pub duplicate_created_at: String,
     /// Cosine similarity to that take.
     pub similarity: f32,
+    /// Whether replacing that take would leave an active class with too few
+    /// examples to fire: the new take can also nearly repeat a third one.
+    replacing_deactivates: bool,
 }
 
 impl PendingTake {
@@ -177,10 +180,16 @@ impl PendingTake {
 
     /// How every shell asks, above the keep/replace/discard buttons.
     pub fn question(&self) -> String {
+        let warning = if self.replacing_deactivates {
+            "Replacing the earlier take would turn off personalized detection for this class until \
+             you add a more varied one. "
+        } else {
+            ""
+        };
         format!(
             "This {} take is nearly identical to one you already saved (similarity {:.2}), so it \
-             would not count as another example. Keep both, replace the earlier take, or discard \
-             this one?",
+             would not count as another example. {warning}Keep both, replace the earlier take, or \
+             discard this one?",
             self.class().as_str().replace('_', " "),
             self.similarity
         )
@@ -237,12 +246,20 @@ pub fn enroll_take<E: Embedder>(
     };
 
     match store.near_duplicate_take(class, &take.embedding, take.peak_snr_db)? {
-        Some((earlier, similarity)) => Ok(TakeOutcome::NearDuplicate(PendingTake {
-            take,
-            duplicate_uuid: earlier.uuid,
-            duplicate_created_at: earlier.created_at,
-            similarity,
-        })),
+        Some((earlier, similarity)) => {
+            let active = |examples: i64| examples >= MIN_TAKES as i64;
+            let counts = store.classifier_enrollment_counts()?;
+            let after =
+                store.classifier_count_after_replacing(class, &earlier.uuid, &take.embedding)?;
+            Ok(TakeOutcome::NearDuplicate(PendingTake {
+                replacing_deactivates: active(counts.get(&class).copied().unwrap_or(0))
+                    && !active(after),
+                take,
+                duplicate_uuid: earlier.uuid,
+                duplicate_created_at: earlier.created_at,
+                similarity,
+            }))
+        }
         None => save_take(store, &take, None).map(TakeOutcome::Saved),
     }
 }
@@ -652,6 +669,27 @@ mod tests {
         }
     }
 
+    /// A Hawk event confirmed on another device, as this one pulls it.
+    fn confirmed_hawk(embedding: Vec<f32>) -> EventFeedback {
+        EventFeedback {
+            event_uuid: uuid::Uuid::new_v4().to_string(),
+            original_class: EventType::Hawk,
+            state: EventFeedbackState::Confirmed,
+            target_class: None,
+            embedding_dim: Some(embedding.len()),
+            embedding: Some(embedding),
+            model_version: None,
+            peak_dbfs: None,
+            mean_dbfs: None,
+            noise_floor_dbfs: None,
+            capture_device_id: None,
+            actor_device_id: "other-device".into(),
+            feedback_updated_at: "2026-07-01T09:00:00.000001Z".into(),
+            synced_at: None,
+            server_revision: 1,
+        }
+    }
+
     fn uuids(store: &Store) -> Vec<Vec<u8>> {
         let takes = store.guided_takes(EventType::Hawk).unwrap();
         takes.into_iter().map(|take| take.uuid).collect()
@@ -989,6 +1027,58 @@ mod tests {
         assert!(detects_hawk(&store));
     }
 
+    /// Near-duplication is not transitive, so replacing one take can make the new
+    /// one repeat a third. The question says so exactly when that stops detection.
+    #[test]
+    fn the_question_warns_when_replacing_would_deactivate_the_class() {
+        // Taught angles, confirmed events, the new take, whether to warn.
+        let cases: [(&[f32], usize, f32, bool); 5] = [
+            // 11 is nearest to 12, but repeats 0 as well.
+            (&[0.0, 12.0, 24.0], 0, 11.0, true),
+            // Confirmed events count toward staying active, either way.
+            (&[0.0, 12.0], 1, 11.0, true),
+            (&[0.0, 12.0, 24.0], 1, 11.0, false),
+            // 13 repeats only the take it would replace.
+            (&[0.0, 12.0, 40.0], 0, 13.0, false),
+            // Nothing to switch off.
+            (&[0.0, 12.0], 0, 11.0, false),
+        ];
+        for (taught, events, degrees, warns) in cases {
+            let store = Store::open_in_memory().unwrap();
+            for &earlier in taught {
+                saved(take_at(&store, earlier, None));
+            }
+            for _ in 0..events {
+                store
+                    .reconcile_feedback(&[confirmed_hawk(vec![1.0, 0.0])], None)
+                    .unwrap();
+            }
+            let was_active = !matches!(badge(&store), ClassStatus::Inactive { .. });
+
+            let pending = duplicate(take_at(&store, degrees, None));
+            let question = pending.question();
+            let similarity = pending.similarity;
+            let warning = "Replacing the earlier take would turn off personalized detection for \
+                           this class until you add a more varied one. ";
+            assert_eq!(
+                question,
+                format!(
+                    "This hawk take is nearly identical to one you already saved (similarity \
+                     {similarity:.2}), so it would not count as another example. {}Keep both, \
+                     replace the earlier take, or discard this one?",
+                    if warns { warning } else { "" }
+                ),
+                "{taught:?} + {events}, then {degrees}"
+            );
+
+            // And it is right about what replacing does.
+            resolve_duplicate(&store, &pending, DuplicateChoice::Replace).unwrap();
+            let is_active = !matches!(badge(&store), ClassStatus::Inactive { .. });
+            assert_eq!(was_active && !is_active, warns);
+            assert_eq!(detects_hawk(&store), is_active);
+        }
+    }
+
     #[test]
     fn replacing_swaps_the_earlier_take_through_the_delete_path() {
         let store = Store::open_in_memory().unwrap();
@@ -1191,23 +1281,7 @@ mod tests {
             saved(take_at(&recorder, degrees, snr));
         }
         let takes = recorder.guided_takes(EventType::Hawk).unwrap();
-        let feedback = [vec![1.0, 0.0], vec![1.0; 7]].map(|embedding| EventFeedback {
-            event_uuid: uuid::Uuid::new_v4().to_string(),
-            original_class: EventType::Hawk,
-            state: EventFeedbackState::Confirmed,
-            target_class: None,
-            embedding_dim: Some(embedding.len()),
-            embedding: Some(embedding),
-            model_version: None,
-            peak_dbfs: None,
-            mean_dbfs: None,
-            noise_floor_dbfs: None,
-            capture_device_id: None,
-            actor_device_id: "other-device".into(),
-            feedback_updated_at: "2026-07-01T09:00:00.000001Z".into(),
-            synced_at: None,
-            server_revision: 1,
-        });
+        let feedback = [vec![1.0, 0.0], vec![1.0; 7]].map(confirmed_hawk);
         recorder.reconcile_feedback(&feedback, None).unwrap();
 
         // The takes at 0 and 3 degrees are one, whatever their levels; feedback
