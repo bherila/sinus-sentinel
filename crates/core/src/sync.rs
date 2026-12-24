@@ -942,7 +942,7 @@ impl<T: TokenStore> SyncEngine<T> {
         let (pushed, pulled) = self.sync_enrollments(store)?;
         outcome.enrollments_pushed = pushed;
         outcome.enrollments_pulled = pulled;
-        outcome.reload_enrollments = pulled > 0 || feedback.classifier_changed;
+        outcome.reload_enrollments = pulled > 0 || self.take_classifier_changed();
 
         Ok(outcome)
     }
@@ -1048,7 +1048,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    fn sample_event(uuid: &str) -> Event {
+    pub(super) fn sample_event(uuid: &str) -> Event {
         Event {
             uuid: uuid.to_string(),
             event_type: EventType::Cough,
@@ -1075,10 +1075,36 @@ mod tests {
 
     /// One captured request.
     #[derive(Debug, Clone)]
-    struct Captured {
-        method: String,
-        path: String,
-        body: String,
+    pub(super) struct Captured {
+        pub(super) method: String,
+        pub(super) path: String,
+        pub(super) body: String,
+        /// Names in lower case.
+        pub(super) headers: std::collections::HashMap<String, String>,
+    }
+
+    pub(super) struct Reply {
+        pub(super) status: u16,
+        pub(super) body: String,
+        pub(super) etag: Option<String>,
+    }
+
+    impl Reply {
+        pub(super) fn ok(body: String) -> Reply {
+            Reply {
+                status: 200,
+                body,
+                etag: None,
+            }
+        }
+
+        pub(super) fn status(status: u16) -> Reply {
+            Reply {
+                status,
+                body: "{}".into(),
+                etag: None,
+            }
+        }
     }
 
     /// A routing mock server.
@@ -1088,8 +1114,8 @@ mod tests {
     /// followed it. Routes are matched by `"METHOD /path"`; anything unmatched
     /// answers 404, which the engine treats as "this PHR predates the feature"
     /// and skips — exactly the behaviour the older-server tests want.
-    struct Mock {
-        url: String,
+    pub(super) struct Mock {
+        pub(super) url: String,
         captured: Arc<Mutex<Vec<Captured>>>,
         shutdown: Arc<AtomicBool>,
         handle: Option<std::thread::JoinHandle<()>>,
@@ -1106,15 +1132,33 @@ mod tests {
             routes: Vec<(&'static str, &'static str)>,
             before_response: impl Fn(&Captured) + Send + 'static,
         ) -> Mock {
+            let routes: std::collections::HashMap<String, String> = routes
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            Mock::serve(move |request| {
+                before_response(request);
+                let key = format!("{} {}", request.method, request.path);
+                match routes.get(&key) {
+                    // The client now checks per-item verdicts, and uuids are
+                    // random, so a canned body cannot name them. This
+                    // sentinel makes the mock accept whatever it was sent.
+                    Some(body) if body == ACCEPT_ALL => {
+                        Reply::ok(accept_all_response(&request.body))
+                    }
+                    Some(body) => Reply::ok(body.clone()),
+                    None => Reply::status(404),
+                }
+            })
+        }
+
+        /// Answer every request with whatever `respond` makes of it.
+        pub(super) fn serve(respond: impl Fn(&Captured) -> Reply + Send + 'static) -> Mock {
             let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
             let url = format!("http://{}", server.server_addr());
             let captured = Arc::new(Mutex::new(Vec::new()));
             let shutdown = Arc::new(AtomicBool::new(false));
 
-            let routes: std::collections::HashMap<String, String> = routes
-                .into_iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect();
             let sink = Arc::clone(&captured);
             let stop = Arc::clone(&shutdown);
 
@@ -1130,34 +1174,29 @@ mod tests {
                     let mut body = String::new();
                     req.as_reader().read_to_string(&mut body).ok();
 
-                    let last_body = body.clone();
+                    let headers = req
+                        .headers()
+                        .iter()
+                        .map(|h| (h.field.to_string().to_lowercase(), h.value.to_string()))
+                        .collect();
                     let request = Captured {
-                        method: method.clone(),
-                        path: path.clone(),
+                        method,
+                        path,
                         body,
+                        headers,
                     };
-                    before_response(&request);
+                    let reply = respond(&request);
                     sink.lock().unwrap().push(request);
 
-                    let key = format!("{method} {path}");
-                    let (code, payload) = match routes.get(&key) {
-                        // The client now checks per-item verdicts, and uuids are
-                        // random, so a canned body cannot name them. This
-                        // sentinel makes the mock accept whatever it was sent.
-                        Some(body) if body == ACCEPT_ALL => (200, accept_all_response(&last_body)),
-                        Some(body) => (200, body.clone()),
-                        None => (404, "{}".to_string()),
+                    let header = |name: &str, value: &str| {
+                        tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
                     };
-
-                    let resp = tiny_http::Response::from_string(payload)
-                        .with_status_code(code)
-                        .with_header(
-                            tiny_http::Header::from_bytes(
-                                &b"Content-Type"[..],
-                                &b"application/json"[..],
-                            )
-                            .unwrap(),
-                        );
+                    let mut resp = tiny_http::Response::from_string(reply.body)
+                        .with_status_code(reply.status)
+                        .with_header(header("Content-Type", "application/json"));
+                    if let Some(etag) = reply.etag {
+                        resp = resp.with_header(header("ETag", &etag));
+                    }
                     req.respond(resp).ok();
                 }
             });
@@ -1170,7 +1209,7 @@ mod tests {
             }
         }
 
-        fn requests(&self) -> Vec<Captured> {
+        pub(super) fn requests(&self) -> Vec<Captured> {
             self.captured.lock().unwrap().clone()
         }
 
@@ -1197,7 +1236,7 @@ mod tests {
 
     /// Echo an `accepted` verdict for every `client_enrollment_uuid` in a
     /// request body.
-    fn accept_all_response(body: &str) -> String {
+    pub(super) fn accept_all_response(body: &str) -> String {
         let uuids: Vec<String> = serde_json::from_str::<serde_json::Value>(body)
             .ok()
             .and_then(|v| v.get("enrollments").cloned())
@@ -1264,7 +1303,7 @@ mod tests {
         );
     }
 
-    fn engine_for(url: String) -> SyncEngine<InMemoryTokenStore> {
+    pub(super) fn engine_for(url: String) -> SyncEngine<InMemoryTokenStore> {
         SyncEngine::for_mode(
             Mode::AutoBatch,
             config(url),

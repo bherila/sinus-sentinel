@@ -2392,7 +2392,7 @@ fn parse_source(s: &str) -> Source {
 mod tests {
     use super::*;
 
-    fn sample_event(uuid: &str) -> Event {
+    pub(super) fn sample_event(uuid: &str) -> Event {
         Event {
             uuid: uuid.to_string(),
             event_type: EventType::Sniffle,
@@ -2417,7 +2417,7 @@ mod tests {
         }
     }
 
-    fn feedback_input(
+    pub(super) fn feedback_input(
         desired_state: EventFeedbackState,
         target_class: Option<EventType>,
     ) -> FeedbackMutationInput {
@@ -2732,7 +2732,7 @@ mod tests {
     }
 
     #[test]
-    fn confirmation_is_device_local_and_unavailable_feedback_still_persists() {
+    fn confirmation_is_durable_sync_work_and_unavailable_feedback_still_persists() {
         let store = Store::open_in_memory().unwrap();
         store.insert_event(&sample_event("confirmed")).unwrap();
         let confirmed = store
@@ -2744,8 +2744,8 @@ mod tests {
         assert!(confirmed.event_changed);
         assert!(!confirmed.classifier_changed);
         assert!(
-            !confirmed.sync_required,
-            "confirmation has no legacy flag transport"
+            confirmed.sync_required,
+            "the document itself is what syncs, with or without a flag"
         );
         assert!(!confirmed.embedding_available);
         assert!(store.classifier_enrollments().unwrap().is_empty());
@@ -2762,7 +2762,7 @@ mod tests {
             .unwrap();
         assert!(cleared.event_changed);
         assert!(!cleared.classifier_changed);
-        assert!(!cleared.sync_required);
+        assert!(cleared.sync_required);
         assert_eq!(
             store.event_feedback("confirmed").unwrap().unwrap().state,
             EventFeedbackState::None
@@ -2946,6 +2946,182 @@ mod tests {
             assert!(physical[0].source_event_uuid.is_none());
             assert_eq!(store.pending_enrollments(10).unwrap().len(), 1);
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Every connection migrates on opening, and the app opens several at once. A
+    /// populated v11 database has to come through that whole.
+    #[test]
+    fn feedback_sync_migration_keeps_every_document_when_opened_concurrently() {
+        let dir = std::env::temp_dir().join(format!("sinus-migrate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.db");
+
+        // Stamps as earlier versions wrote them, oldest first, and what each becomes.
+        let stamps = [
+            ("not a time", "1970-01-01T00:00:00.000000Z"),
+            ("2026-07-01T09:00:00+00:00", "2026-07-01T09:00:00.000000Z"),
+            (
+                "2026-07-01T09:00:00.123456789+00:00",
+                "2026-07-01T09:00:00.123456Z",
+            ),
+            (
+                "2026-07-01T09:00:00.123457+00:00",
+                "2026-07-01T09:00:00.123457Z",
+            ),
+            ("2026-07-01T11:00:01.5+02:00", "2026-07-01T09:00:01.500000Z"),
+        ];
+        let states = [
+            (EventFeedbackState::None, None),
+            (EventFeedbackState::Confirmed, None),
+            (EventFeedbackState::FalsePositive, None),
+            (EventFeedbackState::Corrected, Some(EventType::Hawk)),
+            (EventFeedbackState::Confirmed, None),
+        ];
+        let before: Vec<EventFeedback> = {
+            let store = Store::open(&path).unwrap();
+            for (i, (state, target)) in states.into_iter().enumerate() {
+                let uuid = format!("event-{i}");
+                store.insert_event(&sample_event(&uuid)).unwrap();
+                // One without an embedding, the rest with levels of their own.
+                if i != 2 {
+                    store
+                        .put_event_embedding_full(EventEmbeddingInsert {
+                            event_uuid: &uuid,
+                            embedding: &[i as f32, 0.5],
+                            loudness: Some(WindowLoudness {
+                                peak_dbfs: -10.0 - i as f32,
+                                mean_dbfs: -20.0,
+                                noise_floor_dbfs: -50.0,
+                            }),
+                            model_version: Some("model@1"),
+                            capture_device_id: Some("microphone"),
+                        })
+                        .unwrap();
+                }
+                store
+                    .apply_event_feedback(
+                        &uuid,
+                        feedback_input(EventFeedbackState::FalsePositive, None),
+                    )
+                    .unwrap();
+                store
+                    .apply_event_feedback(&uuid, feedback_input(state, target))
+                    .unwrap();
+            }
+            rewind_schema_to(&store, 11);
+            for (i, (stamp, _)) in stamps.iter().enumerate() {
+                store
+                    .conn
+                    .execute(
+                        "UPDATE event_feedback SET feedback_updated_at = ?2,
+                                synced_at = ?3, server_revision = ?4
+                          WHERE event_uuid = ?1",
+                        params![
+                            format!("event-{i}"),
+                            stamp,
+                            (i == 4).then_some("2026-07-02T00:00:00+00:00"),
+                            i as i64,
+                        ],
+                    )
+                    .unwrap();
+            }
+            let mut read = store
+                .conn
+                .prepare(
+                    "SELECT f.*, e.event_type AS original_class
+                       FROM event_feedback f JOIN events e ON e.uuid = f.event_uuid
+                      ORDER BY f.event_uuid",
+                )
+                .unwrap();
+            let rows = read
+                .query_map([], Store::row_to_event_feedback)
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            rows
+        };
+        assert_eq!(before.len(), stamps.len());
+
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    Store::open(&path).unwrap();
+                });
+            }
+        });
+
+        let store = Store::open(&path).unwrap();
+        for (old, (_, canonical)) in before.iter().zip(stamps) {
+            let migrated = store.event_feedback(&old.event_uuid).unwrap().unwrap();
+            assert_eq!(
+                migrated,
+                EventFeedback {
+                    feedback_updated_at: canonical.to_string(),
+                    ..old.clone()
+                }
+            );
+        }
+        assert!(stamps.is_sorted_by_key(|(_, canonical)| canonical));
+
+        // Everything the PHR has not seen goes up as soon as its event has.
+        let uuids: Vec<String> = before.iter().map(|f| f.event_uuid.clone()).collect();
+        assert!(store.due_feedback().unwrap().is_empty());
+        store.mark_uploaded(&uuids, Utc::now()).unwrap();
+        let due: Vec<String> = store
+            .due_feedback()
+            .unwrap()
+            .into_iter()
+            .map(|(uuid, _)| uuid)
+            .collect();
+        assert_eq!(due, uuids[..4]);
+
+        // The rebuilt table still refuses what the old one did.
+        for assignment in [
+            "state = 'unheard of'",
+            "state = NULL",
+            "state = 'corrected', target_class = NULL",
+            "state = 'none', target_class = 'hawk'",
+            "embedding_dim = 3",
+            "embedding = NULL",
+            "actor_device_id = NULL",
+            "feedback_updated_at = NULL",
+            "server_revision = NULL",
+            "event_uuid = 'event-0'",
+        ] {
+            assert!(
+                store
+                    .conn
+                    .execute(
+                        &format!(
+                            "UPDATE event_feedback SET {assignment} WHERE event_uuid = 'event-3'"
+                        ),
+                        [],
+                    )
+                    .is_err(),
+                "{assignment}"
+            );
+        }
+        let has_index: bool = store
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master
+                  WHERE type = 'index' AND name = 'idx_event_feedback_state'
+                    AND tbl_name = 'event_feedback')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(has_index);
+
+        // And a document still goes with its event.
+        store.purge(&uuids[..1]).unwrap();
+        assert!(store.event_feedback(&uuids[0]).unwrap().is_none());
+        assert!(store.event_feedback(&uuids[1]).unwrap().is_some());
+
+        drop(store);
         std::fs::remove_dir_all(&dir).ok();
     }
 
