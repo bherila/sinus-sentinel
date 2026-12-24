@@ -25,7 +25,6 @@ use chrono::Timelike;
 use sinus_core::store::Store;
 use sinus_core::sync::{Backoff, SyncConfig, SyncEngine, SyncOutcome};
 use sinus_core::token::TokenStore;
-use sinus_core::types::Source;
 
 use crate::settings;
 
@@ -165,10 +164,10 @@ fn sync_config_key(store: &Store) -> (String, Option<i64>) {
     (settings::server_url(store), settings::patient_id(store))
 }
 
-/// The engine configuration for `source`, or `None` if unconfigured. `source`
-/// is a parameter rather than an assumed desktop host: an iPhone must not
-/// upload as `desktop-mac`.
-pub fn sync_config(store: &Store, source: Source) -> Option<SyncConfig> {
+/// The engine configuration, or `None` if unconfigured. Which host and model an
+/// event came from is not configuration: each stored event carries its own
+/// `source` and `model_version`, and the upload reads them from there.
+pub fn sync_config(store: &Store) -> Option<SyncConfig> {
     let base_url = settings::server_url(store);
     if base_url.is_empty() {
         return None;
@@ -179,17 +178,10 @@ pub fn sync_config(store: &Store, source: Source) -> Option<SyncConfig> {
         .ok()
         .flatten()
         .unwrap_or_else(|| "unknown".to_string());
-    let model_version = store
-        .setting_get("model_version")
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "yamnet+proto@0".to_string());
     Some(SyncConfig {
         base_url,
         patient_id,
         device_id,
-        source,
-        model_version,
         batch_size: 500,
     })
 }
@@ -200,11 +192,7 @@ pub fn sync_config(store: &Store, source: Source) -> Option<SyncConfig> {
 /// [`sync_config`] does, but — unlike it — names which ingredient is missing
 /// instead of collapsing every case to `None`, and probes with the exact
 /// token the sync driver would use rather than a fresh read.
-pub fn check_connection(
-    store: &Store,
-    source: Source,
-    token: Arc<dyn TokenStore>,
-) -> ConnectionCheck {
+pub fn check_connection(store: &Store, token: Arc<dyn TokenStore>) -> ConnectionCheck {
     let mode = settings::mode(store);
     if !mode.allows_network() {
         return ConnectionCheck::OfflineStrict;
@@ -218,7 +206,7 @@ pub fn check_connection(
     }
     // Neither ingredient `sync_config` can fail on is missing at this point —
     // both were just confirmed present above.
-    let cfg = sync_config(store, source).expect("server url and patient id are present");
+    let cfg = sync_config(store).expect("server url and patient id are present");
     match SyncEngine::for_mode(mode, cfg, token) {
         Some(engine) => engine.check_connection(),
         // Unreachable given the `allows_network` guard above, but keeps this
@@ -233,10 +221,9 @@ pub fn check_connection(
 fn build_engine(
     mode: Mode,
     store: &Store,
-    source: Source,
     token: Arc<dyn TokenStore>,
 ) -> Option<SyncEngine<Arc<dyn TokenStore>>> {
-    let cfg = sync_config(store, source)?;
+    let cfg = sync_config(store)?;
     SyncEngine::for_mode(mode, cfg, token)
 }
 
@@ -352,7 +339,6 @@ impl Default for TickOutput {
 /// for the sleep/wake loop around it (a background thread for the desktop
 /// tray, a timer/task for SwiftUI).
 pub struct SyncDriver {
-    source: Source,
     policy: FlushPolicy,
     backoff: Backoff,
     engine: Option<SyncEngine<Arc<dyn TokenStore>>>,
@@ -370,9 +356,8 @@ pub struct SyncDriver {
 }
 
 impl SyncDriver {
-    pub fn new(source: Source, policy: FlushPolicy, token: Arc<dyn TokenStore>) -> Self {
+    pub fn new(policy: FlushPolicy, token: Arc<dyn TokenStore>) -> Self {
         SyncDriver {
-            source,
             policy,
             backoff: Backoff::default(),
             engine: None,
@@ -405,7 +390,7 @@ impl SyncDriver {
         // time starts syncing without a relaunch.
         let config_key = sync_config_key(store);
         if self.engine_mode != Some(mode) || self.engine_config != config_key {
-            self.engine = build_engine(mode, store, self.source, Arc::clone(&self.token));
+            self.engine = build_engine(mode, store, Arc::clone(&self.token));
             self.engine_mode = Some(mode);
             self.engine_config = config_key;
             self.backoff.reset();
@@ -678,7 +663,7 @@ mod tests {
             mean_dbfs: Some(-21.0),
             noise_floor_dbfs: Some(-50.0),
             model_version: "test@0".into(),
-            source: Source::DesktopMac,
+            source: sinus_core::types::Source::DesktopMac,
             device_id: "dev".into(),
             uploaded_at: None,
             deleted: false,
@@ -755,7 +740,7 @@ mod tests {
         store.insert_event(&sample_event("a")).unwrap();
 
         let token: Arc<dyn TokenStore> = Arc::new(InMemoryTokenStore::with_token("secret"));
-        let mut driver = SyncDriver::new(Source::DesktopMac, FlushPolicy::default(), token);
+        let mut driver = SyncDriver::new(FlushPolicy::default(), token);
 
         // A single pending event under auto-batch defaults (threshold 50,
         // interval 5 min) would not schedule itself; force the attempt the way
@@ -840,21 +825,18 @@ mod tests {
 
         settings::set_server_url(&store, "").unwrap();
         assert_eq!(
-            check_connection(&store, Source::DesktopMac, Arc::clone(&token)),
+            check_connection(&store, Arc::clone(&token)),
             ConnectionCheck::NoServerUrl
         );
 
         settings::set_server_url(&store, "https://phr.example").unwrap();
         assert_eq!(
-            check_connection(&store, Source::DesktopMac, Arc::clone(&token)),
+            check_connection(&store, Arc::clone(&token)),
             ConnectionCheck::NoPatientId
         );
 
         settings::set_patient_id(&store, Some(7)).unwrap();
-        assert_eq!(
-            check_connection(&store, Source::DesktopMac, token),
-            ConnectionCheck::NoToken
-        );
+        assert_eq!(check_connection(&store, token), ConnectionCheck::NoToken);
     }
 
     #[test]
@@ -866,7 +848,7 @@ mod tests {
         let token: Arc<dyn TokenStore> = Arc::new(InMemoryTokenStore::with_token("secret"));
 
         assert_eq!(
-            check_connection(&store, Source::DesktopMac, token),
+            check_connection(&store, token),
             ConnectionCheck::OfflineStrict
         );
     }
@@ -880,7 +862,7 @@ mod tests {
         let token: Arc<dyn TokenStore> = Arc::new(InMemoryTokenStore::with_token("secret"));
 
         assert_eq!(
-            check_connection(&store, Source::DesktopMac, token),
+            check_connection(&store, token),
             ConnectionCheck::Unauthenticated
         );
     }

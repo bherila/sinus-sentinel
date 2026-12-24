@@ -13,7 +13,6 @@ use std::time::Duration;
 use sinus_app::sync::{FlushPolicy, SyncDriver, SyncState, TickInput};
 use sinus_core::store::Store;
 use sinus_core::token::TokenStore;
-use sinus_core::types::Source;
 
 use crate::shared::{SharedStatus, SyncStatus};
 
@@ -58,11 +57,7 @@ fn map_sync_state(state: SyncState) -> SyncStatus {
 
 fn run_sync(db_path: PathBuf, shared: SharedStatus) -> Result<(), String> {
     let mut store = Store::open(&db_path).map_err(|e| e.to_string())?;
-    let mut driver = SyncDriver::new(
-        Source::current_desktop(),
-        FlushPolicy::default(),
-        new_token_store(),
-    );
+    let mut driver = SyncDriver::new(FlushPolicy::default(), new_token_store());
     let mut observed_signal = shared.sync_generation();
 
     loop {
