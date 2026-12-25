@@ -4402,7 +4402,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "sinus-app"
-version = "0.5.0-alpha"
+version = "0.6.0-alpha"
 dependencies = [
  "chrono",
  "sinus-core",
@@ -4412,7 +4412,7 @@ dependencies = [
 
 [[package]]
 name = "sinus-apple"
-version = "0.5.0-alpha"
+version = "0.6.0-alpha"
 dependencies = [
  "chrono",
  "sinus-app",
@@ -4425,7 +4425,7 @@ dependencies = [
 
 [[package]]
 name = "sinus-cli"
-version = "0.5.0-alpha"
+version = "0.6.0-alpha"
 dependencies = [
  "chrono",
  "serde_json",
@@ -4434,7 +4434,7 @@ dependencies = [
 
 [[package]]
 name = "sinus-core"
-version = "0.5.0-alpha"
+version = "0.6.0-alpha"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4457,7 +4457,7 @@ dependencies = [
 
 [[package]]
 name = "sinus-desktop"
-version = "0.5.0-alpha"
+version = "0.6.0-alpha"
 dependencies = [
  "chrono",
  "eframe",
