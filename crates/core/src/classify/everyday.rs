@@ -43,11 +43,10 @@ impl EverydaySounds {
     }
 
     fn parse(bytes: &[u8]) -> Self {
-        let mut rows = bytes.chunks_exact(EMBED_DIM * 4).map(|row| {
-            row.chunks_exact(4)
-                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                .collect::<Vec<f32>>()
-        });
+        let (values, _) = bytes.as_chunks::<4>();
+        let values: Vec<f32> = values.iter().map(|&b| f32::from_le_bytes(b)).collect();
+        let (rows, _) = values.as_chunks::<EMBED_DIM>();
+        let mut rows = rows.iter().map(|row| row.to_vec());
         let mean = rows.next().unwrap_or_else(|| vec![0.0; EMBED_DIM]);
         EverydaySounds::new(mean, rows.collect())
     }
