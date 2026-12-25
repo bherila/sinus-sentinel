@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+use crate::classify::everyday::EverydaySounds;
 use crate::classify::loudness::LoudnessProfiles;
 use crate::types::EventType;
 
@@ -34,6 +35,27 @@ pub const CONFIDENT_NEGATIVE_VETO_THRESHOLD: f32 = 0.90;
 
 /// The confidence from which [`CONFIDENT_NEGATIVE_VETO_THRESHOLD`] applies.
 pub const CONFIDENT_DETECTION: f32 = 0.60;
+
+/// How closely a window must follow what is particular to a taught class: the
+/// cosine similarity between the two once the part both share with everyday sounds
+/// is taken out ([`EverydaySounds::remainder`]).
+///
+/// The nearest-example similarity alone does not tell a taught sound from an
+/// unrelated one, and does worse the more examples there are to be near to. This
+/// compares against the class as a whole, so more examples only sharpen it.
+pub const DISTINCT_THRESHOLD: f32 = 0.22;
+
+/// From this similarity to an example a window is a repeat of that very sound, so
+/// it matches even if the example is unlike the rest of its class. It also means a
+/// class always recognizes every example it was given.
+pub const SAME_SOUND_THRESHOLD: f32 = 0.90;
+
+/// How closely a window that the native head gives another label must follow the
+/// taught class instead: this, plus [`OVERRULE_PER_CONFIDENCE`] times the native
+/// score. The surer the native head, the clearer the match has to be, or a taught
+/// sniff takes over real coughs and sneezes.
+pub const OVERRULE_BASE: f32 = 0.30;
+pub const OVERRULE_PER_CONFIDENCE: f32 = 0.40;
 
 /// L2-normalize a vector (returns zeros if the input is all-zero).
 pub(crate) fn normalize(v: &[f32]) -> Vec<f32> {
@@ -102,6 +124,12 @@ pub struct PrototypeMatcher {
     /// it is replaced together with the examples it was learned from; matching
     /// itself never reads it.
     loudness: LoudnessProfiles,
+    /// Present when the embeddings are from a backbone it is known for. Without it
+    /// a class is matched on the nearest example alone.
+    everyday: Option<&'static EverydaySounds>,
+    /// What is particular to each class: the mean direction of its examples with
+    /// the everyday part taken out of each.
+    particular: Vec<(EventType, Vec<f32>)>,
 }
 
 impl PrototypeMatcher {
@@ -156,7 +184,35 @@ impl PrototypeMatcher {
             sim_threshold,
             negative_margin,
             loudness: LoudnessProfiles::default(),
+            everyday: None,
+            particular: Vec::new(),
         }
+    }
+
+    /// Tell taught sounds from everyday ones. The pipeline attaches what is known
+    /// about its own backbone, so nothing that builds a matcher has to.
+    pub fn with_everyday_sounds(mut self, everyday: Option<&'static EverydaySounds>) -> Self {
+        self.everyday = everyday;
+        self.particular = everyday.map_or_else(Vec::new, |everyday| {
+            let of_class = |class: EventType| {
+                // f64, so that the order the examples are stored in, which differs
+                // between devices, does not show in the f32 result.
+                let mut sum: Vec<f64> = Vec::new();
+                for (_, example) in self.positives.iter().filter(|(c, _)| *c == class) {
+                    let rest = everyday.remainder(example).unwrap_or_default();
+                    sum.resize(rest.len().max(sum.len()), 0.0);
+                    for (acc, x) in sum.iter_mut().zip(rest) {
+                        *acc += f64::from(x);
+                    }
+                }
+                normalize(&sum.into_iter().map(|x| x as f32).collect::<Vec<_>>())
+            };
+            self.prototypes
+                .iter()
+                .map(|prototype| (prototype.class, of_class(prototype.class)))
+                .collect()
+        });
+        self
     }
 
     /// Replace how many examples each class counts toward activation. Every
@@ -264,14 +320,51 @@ impl PrototypeMatcher {
         negative >= threshold && self.nearest_positive(embedding, class) <= negative
     }
 
-    /// Whether a class clears the similarity threshold and beats its nearest
-    /// negative by the margin.
+    /// Whether a window follows what is particular to `class` by at least
+    /// `threshold`, or repeats one of its examples. Always true when everyday
+    /// sounds are not known for these embeddings.
+    fn is_distinct(
+        &self,
+        embedding: &[f32],
+        class: EventType,
+        similarity: f32,
+        threshold: f32,
+    ) -> bool {
+        if similarity >= SAME_SOUND_THRESHOLD {
+            return true;
+        }
+        let Some(rest) = self.everyday.map(|everyday| everyday.remainder(embedding)) else {
+            return true;
+        };
+        self.particular
+            .iter()
+            .find(|(particular, _)| *particular == class)
+            .zip(rest)
+            .is_some_and(|((_, particular), rest)| cosine(particular, &rest) >= threshold)
+    }
+
+    /// Whether a match is clear enough to replace the label the native head gave
+    /// the same window with this confidence.
+    pub fn overrules(
+        &self,
+        embedding: &[f32],
+        (class, similarity): (EventType, f32),
+        native_confidence: f32,
+    ) -> bool {
+        let threshold = OVERRULE_BASE + OVERRULE_PER_CONFIDENCE * native_confidence;
+        self.is_distinct(embedding, class, similarity, threshold)
+    }
+
+    /// Whether a class clears the similarity threshold, beats its nearest negative
+    /// by the margin, and is told from everyday sounds.
     fn clears_own_gates(&self, embedding: &[f32], class: EventType, similarity: f32) -> bool {
         // Compared against negatives for *this* class only, so a correction's
         // negative (recorded against the wrong class) cannot block the positive
         // it was enrolled alongside.
         let neg = self.nearest_negative(embedding, class);
-        similarity >= self.sim_threshold && similarity >= neg + self.negative_margin
+        similarity >= self.sim_threshold
+            && similarity >= neg + self.negative_margin
+            && self.is_distinct(embedding, class, similarity, DISTINCT_THRESHOLD)
     }
 
     /// Best matching class for an embedding, applying both gates: the similarity
@@ -762,5 +855,78 @@ mod tests {
             ..m
         };
         assert!(strict.best_match(&probe).is_none());
+    }
+
+    fn everyday() -> &'static EverydaySounds {
+        EverydaySounds::for_model("yamnet-test").unwrap()
+    }
+
+    fn taught(class: EventType, embedding: &[f32]) -> Enrollment {
+        Enrollment {
+            class,
+            embedding: embedding.to_vec(),
+            is_negative: false,
+            negative_scoped: false,
+        }
+    }
+
+    /// An unrelated sound is similar to a taught one on the whole, but not in what
+    /// is particular to it.
+    #[test]
+    fn a_match_must_be_told_from_everyday_sounds() {
+        let take = taught(EventType::Hawk, &everyday().example(1.0));
+        let plain = PrototypeMatcher::from_enrollments(&vec![take; 3], 0.65, 0.05);
+        let m = plain.clone().with_everyday_sounds(Some(everyday()));
+        let (unrelated, alike) = (everyday().example(0.15), everyday().example(0.35));
+
+        let (class, similarity) = plain.best_match(&unrelated).unwrap();
+        assert_eq!(class, EventType::Hawk);
+        assert!((0.74..0.76).contains(&similarity), "{similarity}");
+        assert_eq!(m.best_match(&unrelated), None);
+        assert!(m.qualifying_matches(&unrelated).is_empty());
+        // The score of a match that stands is the one it always was.
+        assert_eq!(m.best_match(&alike), plain.best_match(&alike));
+        assert!(m.best_match(&alike).is_some());
+
+        // Another backbone's embeddings: nearest example only.
+        let unknown = m.with_everyday_sounds(None);
+        assert_eq!(unknown.best_match(&unrelated), plain.best_match(&unrelated));
+        assert!(unknown.overrules(&unrelated, (class, similarity), 1.0));
+    }
+
+    /// So no example a user gave is dead weight, whatever the others are like.
+    #[test]
+    fn a_class_recognizes_each_of_its_examples() {
+        let odd = everyday().example(-1.0);
+        let mut enrollments = vec![taught(EventType::Hawk, &everyday().example(1.0)); 5];
+        enrollments.push(taught(EventType::Hawk, &odd));
+        let m = PrototypeMatcher::from_enrollments(&enrollments, 0.65, 0.05)
+            .with_everyday_sounds(Some(everyday()));
+        assert_eq!(m.best_match(&odd).unwrap().0, EventType::Hawk);
+        assert!(m.overrules(&odd, (EventType::Hawk, 1.0), 1.0));
+        // Near it, but a sound of its own, and unlike the class as a whole.
+        assert_eq!(m.best_match(&everyday().example(-0.5)), None);
+    }
+
+    /// Devices pull the same examples in different orders.
+    #[test]
+    fn what_is_particular_to_a_class_does_not_depend_on_example_order() {
+        let mut enrollments: Vec<_> = (0..40)
+            .map(|i| {
+                let mut embedding = everyday().example(1.0 - i as f32 / 20.0);
+                embedding[i * 7] += 0.1;
+                taught(EventType::Hawk, &embedding)
+            })
+            .collect();
+        let particular = |enrollments: &[Enrollment]| {
+            PrototypeMatcher::from_enrollments(enrollments, 0.65, 0.05)
+                .with_everyday_sounds(Some(everyday()))
+                .particular
+        };
+        let one_way = particular(&enrollments);
+        enrollments.reverse();
+        assert_eq!(particular(&enrollments), one_way);
+        enrollments.rotate_left(13);
+        assert_eq!(particular(&enrollments), one_way);
     }
 }

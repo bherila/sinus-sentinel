@@ -118,6 +118,43 @@ cargo run --release -p sinus-cli --features onnx -- evaluate clips --model model
 cargo run --release -p sinus-cli --features onnx -- evaluate clips --model model/yamnet.onnx --no-head
 ```
 
+## `everyday_sounds.bin`: telling taught sounds from everyday ones (SPEC §5, Phase B-lite)
+
+What everyday sounds have in common to YAMNet, so that a taught class does not fire
+on them: the mean of their unit-length embeddings and the 32 directions along which
+those vary most. 33 × 1024 little-endian `f32` (132 KB) in `crates/core/assets/`,
+compiled into `crates/core`. It holds no audio and nothing about any single clip.
+
+```bash
+python -m pip install -r model/requirements-head.txt   # Python 3.11
+python model/build_everyday_sounds.py                  # downloads the clips by id
+```
+
+It belongs to one set of YAMNet weights: rebuild it if `model/yamnet.onnx` is
+converted from others.
+
+**Data and licence.** 2,255 clips from the `dev` split of
+[FSD50K](https://zenodo.org/records/4060432) (cited above): the ids are listed in
+`everyday_sounds_clips.txt`. Every one is CC0 1.0 according to FSD50K's own metadata;
+no clip under another licence is used. Clips of or mentioning coughs, sneezes,
+sniffs, throats, noses and the like are left out. Speech, laughter, breathing and
+domestic, street and nature sounds are in.
+
+**How well it works.** Share of clips on which a class taught with 3 / 10 examples by
+*other* people fires, through the whole Rust pipeline, before → after. The constants
+in `crates/core/src/classify/proto.rs` were chosen on other speakers and clips.
+
+| Taught | Same sound, new speakers | Unrelated sounds | Breathing |
+|---|---|---|---|
+| sniffs, as `sniffle` | 95 → 80 / 98 → 89 | 16 → 3 / 24 → 4 | 56 → 20 / 68 → 33 |
+| sniffs, as `snort_suck` | 95 → 41 / 98 → 78 | 16 → 3 / 24 → 4 | 73 → 30 / 85 → 47 |
+| throat clearing, as `hawk` | 83 → 42 / 96 → 71 | 12 → 4 / 20 → 5 | 55 → 16 / 74 → 26 |
+
+Three examples of one's own voice recognize 77% of that person's later sniffs as
+`snort_suck` (96% before) and 67% of their throat clears as `hawk` (76% before).
+Measured on 150 VocalSound speakers (53 later sniffs, 21 later throat clears, performed on
+request), ESC-50 folds 3–5 and FSD50K's `eval` split, which serve for measuring only.
+
 ## `labels.json`
 
 Optional map of AudioSet index → human label, for debugging `cli classify`

@@ -21,11 +21,12 @@ use chrono::{DateTime, Utc};
 
 use crate::classify::decision::{DecisionEngine, WindowHit, WindowScores};
 use crate::classify::embed::Embedder;
+use crate::classify::everyday::EverydaySounds;
 use crate::classify::head::{self, LabelHead};
 use crate::classify::loudness::{
     self, CandidateSource, LoudnessConfig, LoudnessProfiles, LoudnessRanking,
 };
-use crate::classify::native::AudiosetMap;
+use crate::classify::native::{AudiosetMap, NativeScores};
 use crate::classify::proto::PrototypeMatcher;
 use crate::classify::uncertainty;
 use crate::error::Result;
@@ -514,7 +515,7 @@ impl<E: Embedder> Pipeline<E> {
 
     /// Attach a prototype matcher for the enrolled custom classes (SPEC §5 B-lite).
     pub fn with_prototypes(mut self, proto: PrototypeMatcher) -> Self {
-        self.proto = Some(proto);
+        self.set_prototypes(Some(proto));
         self
     }
 
@@ -542,7 +543,9 @@ impl<E: Embedder> Pipeline<E> {
     /// Replace personalized examples after a Teach-mode sample is saved, without
     /// restarting the microphone stream or resetting gate/session state.
     pub fn set_prototypes(&mut self, proto: Option<PrototypeMatcher>) {
-        self.proto = proto;
+        // Only the backbone knows what its embeddings of everyday sounds look like.
+        let everyday = EverydaySounds::for_model(&self.embedder.model_version());
+        self.proto = proto.map(|matcher| matcher.with_everyday_sounds(everyday));
     }
 
     /// Retune detection sensitivity in place.
@@ -673,16 +676,19 @@ impl<E: Embedder> Pipeline<E> {
                             .as_ref()
                             .and_then(|m| m.best_match(&features.embedding))
                     })
-                    .flatten();
+                    .flatten()
+                    .filter(|&matched| {
+                        self.overrules_native(&native, matched, energy_peak, &features.embedding)
+                    });
                 let proto_vec: Vec<(EventType, f32)> = proto_hit.into_iter().collect();
 
                 let scores = WindowScores::merge(&native, &proto_vec, energy_peak);
                 let native_hit = self.decision.decide(&scores);
                 // A qualifying personalized match is a disambiguation signal, not
-                // another probability on YAMNet's scale. Let it override a generic
-                // native label (notably nose-blow-as-sneeze and sniff-as-cough),
-                // while still applying the normal threshold, energy, and speech
-                // guards to the personalized candidate.
+                // another probability on YAMNet's scale. One clear enough to be here
+                // overrides a generic native label (notably nose-blow-as-sneeze and
+                // sniff-as-cough), while still applying the normal threshold,
+                // energy, and speech guards to the personalized candidate.
                 let personalized_hit = proto_hit.and_then(|personalized| {
                     self.decision.decide(&personalized_scores(
                         native.speech,
@@ -708,7 +714,14 @@ impl<E: Embedder> Pipeline<E> {
                     } else {
                         CandidateSource::Native
                     };
-                    self.rank_by_loudness(source, baseline, &scores, &features.embedding, levels)
+                    self.rank_by_loudness(
+                        source,
+                        baseline,
+                        &native,
+                        &scores,
+                        &features.embedding,
+                        levels,
+                    )
                 });
                 let hit = ranking.as_ref().map(|r| r.selected).or(hit);
 
@@ -783,6 +796,26 @@ impl<E: Embedder> Pipeline<E> {
             .is_some_and(|matcher| matcher.vetoes(embedding, hit.event_type, hit.confidence))
     }
 
+    /// Whether a taught match may take a window from the native head: always when
+    /// that says nothing, agrees, or was reported wrong about this sound, and
+    /// otherwise only when the match is clear enough against its confidence.
+    fn overrules_native(
+        &self,
+        native: &NativeScores,
+        matched: (EventType, f32),
+        energy_peak: bool,
+        embedding: &[f32],
+    ) -> bool {
+        self.decision
+            .decide(&WindowScores::merge(native, &[], energy_peak))
+            .filter(|label| label.event_type != matched.0 && !self.vetoes(embedding, label))
+            .is_none_or(|label| {
+                self.proto
+                    .as_ref()
+                    .is_some_and(|m| m.overrules(embedding, matched, label.confidence))
+            })
+    }
+
     /// Rank `baseline` against every other class that passed the same gates on
     /// the same head. A personalized match outranks the native head and scores on
     /// a different scale, so rivals never cross from one to the other.
@@ -790,6 +823,7 @@ impl<E: Embedder> Pipeline<E> {
         &self,
         source: CandidateSource,
         baseline: WindowHit,
+        native: &NativeScores,
         scores: &WindowScores,
         embedding: &[f32],
         levels: Option<WindowLevels>,
@@ -798,6 +832,9 @@ impl<E: Embedder> Pipeline<E> {
             (CandidateSource::Personalized, Some(matcher)) => matcher
                 .qualifying_matches(embedding)
                 .into_iter()
+                .filter(|&matched| {
+                    self.overrules_native(native, matched, scores.energy_peak, embedding)
+                })
                 .filter_map(|(class, similarity)| {
                     let alone =
                         personalized_scores(scores.speech, (class, similarity), scores.energy_peak);
@@ -862,7 +899,7 @@ fn personalized_scores(
     energy_peak: bool,
 ) -> WindowScores {
     WindowScores::merge(
-        &crate::classify::native::NativeScores {
+        &NativeScores {
             speech,
             ..Default::default()
         },
@@ -1309,6 +1346,57 @@ mod tests {
         let events = fired(plain("sniffle", "yamnet-test").with_prototypes(matcher));
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].0, EventType::NoseBlow);
+    }
+
+    /// A taught class takes a window from the native head only when it is clearer
+    /// than that is sure, and from silence whenever it matches.
+    #[test]
+    fn a_taught_match_must_outdo_a_confident_native_label() {
+        use EventType::{Cough, NoseBlow};
+        let everyday = EverydaySounds::for_model("yamnet-test").unwrap();
+        let fired = |version: &str, likeness, native_cough, cough_reported| {
+            let heard = everyday.example(likeness);
+            let mut native_scores = vec![0.0; crate::classify::embed::AUDIOSET_CLASSES];
+            native_scores[AudiosetMap::default().cough] = native_cough;
+            let embedder = MockEmbedder {
+                features: WindowFeatures {
+                    audioset_scores: Some(native_scores),
+                    embedding: heard.clone(),
+                    energy_peak: true,
+                },
+                version: version.to_string(),
+            };
+            let take = |class, embedding, is_negative| Enrollment {
+                class,
+                embedding,
+                is_negative,
+                negative_scoped: is_negative,
+            };
+            let mut enrollments = vec![take(NoseBlow, everyday.example(1.0), false); 3];
+            if cough_reported {
+                enrollments.push(take(Cough, heard, true));
+            }
+            let matcher = PrototypeMatcher::from_enrollments(&enrollments, 0.65, 0.05);
+            let signal = synth::sine(16_000 * 2, 16_000, 500.0, 0.8);
+            Pipeline::new(PipelineConfig::default(), embedder)
+                .without_head()
+                .with_prototypes(matcher)
+                .process(&signal)
+                .unwrap()
+                .events
+                .iter()
+                .map(|e| e.event_type)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fired("yamnet-test", 0.1, 0.0, false), []);
+        assert_eq!(fired("yamnet-test", 0.4, 0.0, false), [NoseBlow]);
+        assert_eq!(fired("yamnet-test", 0.4, 0.8, false), [Cough]);
+        assert_eq!(fired("yamnet-test", 0.5, 0.35, false), [NoseBlow]);
+        assert_eq!(fired("yamnet-test", 0.65, 0.8, false), [NoseBlow]);
+        // The user said this sound is not a cough, so there is nothing to outdo.
+        assert_eq!(fired("yamnet-test", 0.4, 0.8, true), [NoseBlow]);
+        // On a backbone whose everyday sounds are unknown a match always wins.
+        assert_eq!(fired("test", 0.1, 0.8, false), [NoseBlow]);
     }
 
     /// When loudness ranking changes the winner, the margin belongs to the class
