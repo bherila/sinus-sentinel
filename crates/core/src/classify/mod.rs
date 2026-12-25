@@ -4,6 +4,8 @@
 //!   backbones) producing per-window features.
 //! - [`native`]: Phase A native head mapping AudioSet scores to our classes.
 //! - [`head`]: Phase B-full trained head that corrects those scores' labels.
+//! - [`everyday`]: what everyday sounds have in common, for telling taught ones
+//!   apart from them.
 //! - [`proto`]: Phase B-lite few-shot [`PrototypeMatcher`].
 //! - [`takes`]: which guided Teach takes are redundant.
 //! - [`decision`]: stage-④ [`DecisionEngine`] (thresholds, weak-class coincidence,
@@ -14,6 +16,7 @@
 
 pub mod decision;
 pub mod embed;
+pub mod everyday;
 pub mod head;
 pub mod loudness;
 pub mod native;
@@ -26,6 +29,7 @@ pub mod yamnet;
 
 pub use decision::{DecisionConfig, DecisionEngine, WindowHit, WindowScores};
 pub use embed::{BandHeuristicEmbedder, Embedder, MockEmbedder, WindowFeatures, EMBED_DIM};
+pub use everyday::EverydaySounds;
 pub use loudness::{
     LoudnessConfig, LoudnessProfile, LoudnessProfiles, LoudnessRanking, LoudnessSample,
 };
