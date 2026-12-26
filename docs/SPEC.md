@@ -44,6 +44,8 @@ Two-phase model strategy (§5): ship v1 with the four native classes; add the th
 **Derived metric — daily congestion score (v1, deliberately simple):**
 `score = 2·(sniffle + snort_suck) + 1·(nose_blow + hawk + throat_clearing) + 0.5·cough`, normalized per monitored-hour. Blockage indicators weigh double because they indicate the state; clearing actions indicate the response. Rendered as a 7/30-day trend both in-app and later in the PHR web UI.
 
+Today’s rate uses the time this device processed microphone samples for detection. Silence counts. Pauses, gaps and Teach recordings do not. The device saves only the start and end times of these intervals in local SQLite, checkpointing every 30 seconds and on stop. History clips them to the current local day and counts overlapping intervals once. Events from before time tracking remain visible in the daily totals. Only events inside measured intervals contribute to the rate, which appears after six minutes of monitoring.
+
 ---
 
 ## 3. Technology choice

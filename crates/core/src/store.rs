@@ -761,6 +761,15 @@ impl Store {
                 15,
                 "ALTER TABLE events ADD COLUMN user_reported INTEGER NOT NULL DEFAULT 0;",
             ),
+            (
+                // Only local clock bounds, never audio or synced settings.
+                16,
+                "CREATE TABLE monitoring_intervals (
+                    start_ms INTEGER PRIMARY KEY,
+                    end_ms INTEGER NOT NULL CHECK (end_ms > start_ms)
+                 );
+                 CREATE INDEX idx_monitoring_end ON monitoring_intervals(end_ms);",
+            ),
         ];
 
         // The three worker threads each open their own Store at startup, so on
@@ -794,6 +803,30 @@ impl Store {
             tx.commit()?;
         }
         Ok(())
+    }
+
+    /// Extend a local monitoring interval, including a retry of the same checkpoint.
+    pub fn save_monitoring_interval(&self, span: std::ops::Range<i64>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO monitoring_intervals(start_ms, end_ms) VALUES (?1, ?2)
+             ON CONFLICT(start_ms) DO UPDATE SET end_ms = MAX(end_ms, excluded.end_ms)",
+            params![span.start, span.end],
+        )?;
+        Ok(())
+    }
+
+    /// UTC millisecond intervals intersecting the requested window.
+    pub fn monitoring_intervals(
+        &self,
+        window: std::ops::Range<i64>,
+    ) -> Result<Vec<std::ops::Range<i64>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT start_ms, end_ms FROM monitoring_intervals WHERE end_ms > ?1 AND start_ms < ?2",
+        )?;
+        let rows = stmt.query_map(params![window.start, window.end], |r| {
+            Ok(r.get(0)?..r.get(1)?)
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Current schema version (highest applied migration).
@@ -2805,6 +2838,7 @@ mod tests {
     /// newest-first, so a new migration needs only its own entry at the top.
     fn rewind_schema_to(store: &Store, version: i64) {
         let undo: &[(i64, &str)] = &[
+            (16, "DROP TABLE monitoring_intervals;"),
             (15, "ALTER TABLE events DROP COLUMN user_reported;"),
             (
                 14,

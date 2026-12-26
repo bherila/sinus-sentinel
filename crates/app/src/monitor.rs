@@ -48,6 +48,7 @@ impl MonitoringConfig {
 pub struct MonitoringEngine<E: Embedder> {
     store: Store,
     pipeline: StreamingPipeline<E>,
+    coverage: crate::coverage::Coverage,
     config: MonitoringConfig,
     device_id: String,
     context: Option<EventContext>,
@@ -58,6 +59,12 @@ pub struct MonitoringEngine<E: Embedder> {
     /// quitting discards it.
     pending_duplicate: Option<PendingTake>,
     missed: MissedSounds,
+}
+
+impl<E: Embedder> Drop for MonitoringEngine<E> {
+    fn drop(&mut self) {
+        self.coverage.finish(&self.store);
+    }
 }
 
 impl<E: Embedder> MonitoringEngine<E> {
@@ -83,6 +90,7 @@ impl<E: Embedder> MonitoringEngine<E> {
         Ok(Self {
             store,
             pipeline,
+            coverage: Default::default(),
             config,
             device_id,
             context: None,
@@ -94,6 +102,7 @@ impl<E: Embedder> MonitoringEngine<E> {
     }
 
     pub fn start_session(&mut self, started_at: DateTime<Utc>, tz_offset_min: i32) {
+        self.coverage.finish(&self.store);
         self.pipeline.reset_stream();
         self.missed.reset();
         self.context = Some(EventContext {
@@ -110,18 +119,28 @@ impl<E: Embedder> MonitoringEngine<E> {
     }
 
     pub fn push_pcm_16k(&mut self, samples: &[f32]) -> Result<Vec<Event>> {
-        if self.context.is_none() {
+        let Some(context) = &self.context else {
             return Err(Error::Config(
                 "start a monitoring session before pushing audio".to_string(),
             ));
-        }
+        };
+        let before = self.pipeline.stream_ms();
         let detected = self.pipeline.push(samples)?;
+        if !self.suppress_persistence {
+            self.coverage.record(
+                &self.store,
+                context.base_time,
+                before,
+                self.pipeline.stream_ms(),
+            );
+        }
         self.persist(detected)
     }
 
     /// Flush tail state, persist any final event, and make subsequent PCM invalid
     /// until a new session is explicitly started.
     pub fn stop_session(&mut self) -> Result<Vec<Event>> {
+        self.coverage.finish(&self.store);
         let result = self.stop_session_inner();
         // Cleared unconditionally, even on the error path above: a crash or a
         // forgotten un-suppress must not leave the *next* session permanently mute.
@@ -151,6 +170,10 @@ impl<E: Embedder> MonitoringEngine<E> {
         self.pipeline
             .set_prototypes(prototypes_from_store(&self.store)?);
         Ok(())
+    }
+
+    pub fn coverage(&self) -> crate::coverage::Coverage {
+        self.coverage.clone()
     }
 
     pub fn store(&self) -> &Store {

@@ -146,14 +146,20 @@ const QUIET_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(
 fn run(db_path: PathBuf, shared: SharedStatus) -> Result<(), String> {
     shared.register_capture_thread();
     let store = Store::open(&db_path).map_err(|e| e.to_string())?;
+    let result = capture(&store, &shared);
+    shared.coverage.finish(&store);
+    result
+}
+
+fn capture(store: &Store, shared: &SharedStatus) -> Result<(), String> {
     let _ = store.prune_event_embeddings(
         Utc::now() - chrono::Duration::days(EVENT_EMBEDDING_RETENTION_DAYS),
     );
-    let device_id = settings::ensure_device_id(&store);
+    let device_id = settings::ensure_device_id(store);
 
-    let embedder = build_embedder(&store, &shared);
+    let embedder = build_embedder(store, shared);
 
-    let prototypes = prototypes_from_store(&store).map_err(|e| e.to_string())?;
+    let prototypes = prototypes_from_store(store).map_err(|e| e.to_string())?;
 
     // One StreamingPipeline for the life of the stream (SPEC §1, live capture):
     // gate/sessionizer/mel state persists across reads, so events straddling a read
@@ -161,7 +167,7 @@ fn run(db_path: PathBuf, shared: SharedStatus) -> Result<(), String> {
     // events carry sample-counter timestamps relative to the stream start; map that
     // origin to wall-clock ONCE, here, rather than doing per-chunk `Utc::now()` math.
     let mut config = PipelineConfig::passive_live_monitoring();
-    config.decision.sensitivity = settings::sensitivity(&store);
+    config.decision.sensitivity = settings::sensitivity(store);
     let mut pipeline = StreamingPipeline::new(config, embedder);
     if let Some(prototypes) = prototypes {
         pipeline = pipeline.with_prototypes(prototypes);
@@ -178,7 +184,7 @@ fn run(db_path: PathBuf, shared: SharedStatus) -> Result<(), String> {
     let mut source: Option<CpalAudioSource> = None;
     let mut teach_capture: Option<TakeBuffer> = None;
     let mut gate_was_open = false;
-    let mut pause_on_low_power = settings::pause_on_low_power(&store);
+    let mut pause_on_low_power = settings::pause_on_low_power(store);
     let mut last_power_check: Option<std::time::Instant> = None;
     let mut last_quiet_check: Option<std::time::Instant> = None;
     loop {
@@ -189,13 +195,13 @@ fn run(db_path: PathBuf, shared: SharedStatus) -> Result<(), String> {
         }
 
         if shared.take_enrollment_reload() {
-            pipeline.set_prototypes(prototypes_from_store(&store).map_err(|e| e.to_string())?);
+            pipeline.set_prototypes(prototypes_from_store(store).map_err(|e| e.to_string())?);
         }
 
         // Sensitivity and power policy can change locally or arrive from sync.
         if shared.take_settings_reload() {
-            pipeline.set_sensitivity(settings::sensitivity(&store));
-            pause_on_low_power = settings::pause_on_low_power(&store);
+            pipeline.set_sensitivity(settings::sensitivity(store));
+            pause_on_low_power = settings::pause_on_low_power(store);
             last_power_check = None;
             last_quiet_check = None;
         }
@@ -223,6 +229,7 @@ fn run(db_path: PathBuf, shared: SharedStatus) -> Result<(), String> {
             // hardware/driver power down. Reset the streaming state because a
             // paused gap must not merge sessions or skew sample-clock timestamps.
             source = None;
+            shared.coverage.finish(store);
             pipeline.reset_stream();
             if let Some(capture) = teach_capture.take() {
                 shared.fail_teach(capture.class());
@@ -270,6 +277,7 @@ fn run(db_path: PathBuf, shared: SharedStatus) -> Result<(), String> {
         // Advance first, then publish the state produced by this buffer. Reading
         // before `push` made every UI transition one audio buffer stale and hid
         // the beginning/end of calibration.
+        let before = pipeline.stream_ms();
         let events = match pipeline.push(&buf[..n]) {
             Ok(events) => events,
             Err(error) => {
@@ -297,6 +305,9 @@ fn run(db_path: PathBuf, shared: SharedStatus) -> Result<(), String> {
         // above before any of this code runs, so `shared.quiet()` cannot be true
         // here. This check remains a defensive guard.
         if !shared.quiet() && !teaching {
+            shared
+                .coverage
+                .record(store, ctx.base_time, before, pipeline.stream_ms());
             for detected in &events {
                 let event = pipeline.to_event(detected, &ctx);
                 if store.insert_event(&event).is_ok() {
@@ -313,7 +324,7 @@ fn run(db_path: PathBuf, shared: SharedStatus) -> Result<(), String> {
         if teach_capture.as_ref().is_some_and(TakeBuffer::is_complete) {
             let capture = teach_capture.take().expect("checked above");
             match teach::enroll_take(
-                &store,
+                store,
                 &pipeline,
                 capture.class(),
                 capture.samples(),
@@ -322,7 +333,7 @@ fn run(db_path: PathBuf, shared: SharedStatus) -> Result<(), String> {
                 Ok(TakeOutcome::NearDuplicate(pending)) => shared.ask_about_duplicate(pending),
                 Ok(TakeOutcome::Saved(result)) => {
                     pipeline
-                        .set_prototypes(prototypes_from_store(&store).map_err(|e| e.to_string())?);
+                        .set_prototypes(prototypes_from_store(store).map_err(|e| e.to_string())?);
                     shared.finish_teach(&result);
                     // Push the new take so another machine inherits it without
                     // waiting for an unrelated event flush.
