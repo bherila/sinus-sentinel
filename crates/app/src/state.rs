@@ -167,6 +167,42 @@ fn local_midnight_utc(date: NaiveDate, offset: FixedOffset) -> DateTime<Utc> {
         .with_timezone(&Utc)
 }
 
+#[derive(Default)]
+pub struct Today {
+    pub counts: HashMap<EventType, i64>,
+    pub monitored_hours: f64,
+    pub score: f64,
+}
+
+/// Keep every event visible. Only sounds inside measured intervals belong
+/// in the rate, especially on the day of an upgrade from an untimed build.
+pub fn today_summary(
+    store: &Store,
+    coverage: &crate::coverage::Coverage,
+    now: DateTime<Utc>,
+    offset_minutes: i32,
+) -> Result<Today> {
+    let start = local_midnight_at_offset(now, offset_minutes);
+    let spans = coverage.intervals(store, start, now)?;
+    let monitored_hours = spans.iter().map(|r| r.end - r.start).sum::<i64>() as f64 / 3_600_000.0;
+    let mut counts = HashMap::new();
+    let mut measured = HashMap::new();
+    for event in store.events_in_range(start, start + Duration::days(1))? {
+        let class = event.effective_type();
+        *counts.entry(class).or_default() += 1;
+        let at = event.occurred_at.timestamp_millis();
+        let i = spans.partition_point(|r| r.end <= at);
+        if spans.get(i).is_some_and(|r| r.contains(&at)) {
+            *measured.entry(class).or_default() += 1;
+        }
+    }
+    Ok(Today {
+        counts,
+        monitored_hours,
+        score: congestion_score(&measured, monitored_hours),
+    })
+}
+
 /// Daily congestion score (SPEC §2): weighted event sum normalized per monitored
 /// hour. Blockage indicators weigh double, clearing actions 1, cough 0.5.
 pub fn congestion_score(counts: &HashMap<EventType, i64>, monitored_hours: f64) -> f64 {
@@ -174,7 +210,7 @@ pub fn congestion_score(counts: &HashMap<EventType, i64>, monitored_hours: f64) 
         .iter()
         .map(|(et, &n)| et.congestion_weight() * n as f64)
         .sum();
-    if monitored_hours <= 0.0 {
+    if monitored_hours <= 0.0 || weighted == 0.0 {
         return 0.0;
     }
     weighted / monitored_hours
@@ -244,6 +280,37 @@ mod tests {
             reject_count: 0,
             rejected_at: None,
         }
+    }
+
+    #[test]
+    fn checkpoint_and_live_tail_count_once_and_legacy_events_stay_out_of_the_rate() {
+        let store = Store::open_in_memory().unwrap();
+        let coverage = crate::coverage::Coverage::default();
+        let start = "2026-07-24T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        for seconds in [-1, 0, 1799, 1800] {
+            store
+                .insert_event(&event(EventType::Cough, start + Duration::seconds(seconds)))
+                .unwrap();
+        }
+        let now = start + Duration::hours(2);
+        let summary = || today_summary(&store, &coverage, now, 0).unwrap();
+        assert_eq!(summary().counts[&EventType::Cough], 4);
+        assert_eq!(summary().score, 0.0);
+        coverage.record(&store, start, 0, 30_000);
+        assert_eq!(
+            today_summary(&store, &Default::default(), now, 0)
+                .unwrap()
+                .monitored_hours,
+            30.0 / 3600.0
+        );
+        coverage.record(&store, start, 30_000, 1_799_000);
+        coverage.record(&store, start, 1_799_000, 1_800_000);
+        assert_eq!(summary().monitored_hours, 0.5);
+        assert_eq!(summary().score, 2.0);
+        coverage.finish(&store);
+        coverage.record(&store, start, 60_000, 120_000);
+        assert_eq!(summary().monitored_hours, 0.5);
+        assert_eq!(summary().score, 2.0);
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! owns monitoring-session state, the streaming detector, persistence, settings,
 //! and history projections shared by every UI.
 
+pub mod coverage;
 pub mod flag;
 pub mod instance;
 pub mod missed;

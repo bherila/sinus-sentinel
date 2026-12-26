@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @Environment(EngineHost.self) private var host
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         NavigationStack {
@@ -49,6 +50,23 @@ struct ContentView: View {
             .padding()
         }
         .navigationTitle("Sinus Sentinel")
+        // Quiet audio advances the denominator even if no event triggers a refresh.
+        // Keep polling scoped to the visible history screen and active capture.
+        .task(id: scenePhase == .active && host.monitor.isCapturing) {
+            guard scenePhase == .active else { return }
+            host.history.refresh()
+            guard host.monitor.isCapturing else { return }
+            do {
+                try await Task.sleep(for: .seconds(2))
+                while !Task.isCancelled {
+                    host.history.refresh()
+                    try await Task.sleep(for: .seconds(30))
+                }
+            } catch { /* The screen disappeared or capture stopped. */ }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            host.history.refresh()
+        }
         .navigationDestination(
             isPresented: Binding(
                 get: { host.history.isDayOpen },
@@ -196,9 +214,17 @@ struct ContentView: View {
             }
 
             if let snapshot = host.history.snapshot {
-                Text(
-                    "Congestion score: \(snapshot.congestionScorePerMonitoredHour, specifier: "%.2f") per monitored hour (\(snapshot.monitoredHours, specifier: "%.1f") monitored hours)"
-                )
+                Group {
+                    if snapshot.monitoredHours == 0 {
+                        Text("No monitoring time recorded today")
+                    } else if snapshot.monitoredHours < 0.1 {
+                        Text("Monitored for \(max(1, Int(snapshot.monitoredHours * 3600))) seconds today. Score available after 6 minutes.")
+                    } else {
+                        Text(
+                            "Congestion score: \(snapshot.congestionScorePerMonitoredHour, specifier: "%.2f") per monitored hour (\(snapshot.monitoredHours, specifier: "%.1f") monitored hours)"
+                        )
+                    }
+                }
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             }

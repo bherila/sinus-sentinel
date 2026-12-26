@@ -401,11 +401,7 @@ pub struct HistorySnapshot {
     /// events qualify, and in what order, is `sinus_app::review`'s decision.
     pub needs_review: Vec<AppleReviewItem>,
     pub congestion_score_per_monitored_hour: f64,
-    /// Hours elapsed since local midnight, unclamped — so a UI can say "3.2
-    /// monitored hours" next to the score instead of showing a rate with no
-    /// denominator. `congestion_score_per_monitored_hour` divides by a clamped
-    /// version of this internally (to stay finite moments after midnight); this
-    /// field reports the real elapsed time, including a true zero.
+    /// Hours of audio monitored today on this device, excluding pauses and training.
     pub monitored_hours: f64,
 }
 
@@ -956,6 +952,7 @@ const RECENT_EVENT_WINDOW: chrono::Duration = chrono::Duration::minutes(5);
 #[derive(uniffi::Object)]
 pub struct AppleEngine {
     inner: Mutex<MonitoringEngine<ForeignEmbedder>>,
+    coverage: sinus_app::coverage::Coverage,
     /// A second, read-only connection to the same database. Projections are read
     /// from the UI thread while `inner` can be held for the length of a Core ML
     /// inference on the audio queue; sharing one lock would stall the UI behind
@@ -1041,6 +1038,7 @@ impl AppleEngine {
         let reader = Store::open(&config.database_path)?;
         let database_path = config.database_path.clone();
         Ok(Arc::new(Self {
+            coverage: engine.coverage(),
             inner: Mutex::new(engine),
             reader: Mutex::new(reader),
             gate_open: AtomicBool::new(false),
@@ -1149,7 +1147,8 @@ impl AppleEngine {
         check_timezone_offset(timezone_offset_minutes)?;
         let now = timestamp(now_epoch_ms)?;
         let store = self.reader()?;
-        let today = sinus_app::state::today_counts_at_offset(&store, now, timezone_offset_minutes);
+        let today =
+            sinus_app::state::today_summary(&store, &self.coverage, now, timezone_offset_minutes)?;
         let histogram = sinus_app::state::daily_histogram_at_offset(
             &store,
             days as i64,
@@ -1172,13 +1171,8 @@ impl AppleEngine {
                 event: item.stored.into(),
             })
             .collect();
-        let monitored_hours = (now
-            - sinus_app::state::local_midnight_at_offset(now, timezone_offset_minutes))
-        .num_minutes() as f64
-            / 60.0;
-
         Ok(HistorySnapshot {
-            today: event_counts(&today),
+            today: event_counts(&today.counts),
             days: histogram
                 .into_iter()
                 .map(|day| DayBucket {
@@ -1188,11 +1182,8 @@ impl AppleEngine {
                 .collect(),
             recent_events,
             needs_review,
-            congestion_score_per_monitored_hour: sinus_app::state::congestion_score(
-                &today,
-                monitored_hours.max(0.1),
-            ),
-            monitored_hours,
+            congestion_score_per_monitored_hour: today.score,
+            monitored_hours: today.monitored_hours,
         })
     }
 
@@ -2752,22 +2743,60 @@ mod tests {
     }
 
     #[test]
-    fn monitored_hours_reports_elapsed_time_since_local_midnight() {
+    fn monitored_hours_follow_audio_across_teaching_pauses_and_relaunch() {
         let (engine, dir) = temp_engine();
-        let now = Utc::now();
-        let midnight = sinus_app::state::local_midnight_at_offset(now, 0);
-        let an_hour_after_midnight = midnight + chrono::Duration::hours(1);
-
-        let history = engine
-            .history(1, an_hour_after_midnight.timestamp_millis(), 0)
-            .unwrap();
-
-        assert!(
-            (history.monitored_hours - 1.0).abs() < 0.01,
-            "expected roughly 1.0 monitored hours, got {}",
-            history.monitored_hours
+        let start = "2026-07-23T12:00:00Z"
+            .parse::<DateTime<Utc>>()
+            .unwrap()
+            .timestamp_millis();
+        let history = |engine: &AppleEngine| engine.history(1, start + 3_600_000, 0).unwrap();
+        let seconds = |engine: &AppleEngine| history(engine).monitored_hours * 3600.0;
+        assert_eq!(seconds(&engine), 0.0);
+        assert_eq!(
+            history(&engine)
+                .congestion_score_per_monitored_hour
+                .to_bits(),
+            0
         );
+        engine.start_monitoring(start, 0).unwrap();
+        assert_eq!(seconds(&engine), 0.0);
+        engine.push_pcm_16k(vec![0.0; 16_000]).unwrap();
+        // History must not wait for the inference lock, even during a live session.
+        {
+            let _guard = engine.lock().unwrap();
+            assert_eq!(seconds(&engine), 1.0);
+        }
+        engine.begin_teach_take().unwrap();
+        engine.push_pcm_16k(vec![0.0; 32_000]).unwrap();
+        engine.cancel_teach_take().unwrap();
+        engine.push_pcm_16k(vec![0.0; 16_000]).unwrap();
+        engine.stop_monitoring().unwrap();
+        assert_eq!(seconds(&engine), 2.0);
+        engine.start_monitoring(start + 1_800_000, 0).unwrap();
+        engine.push_pcm_16k(vec![0.0; 32_000]).unwrap();
+        engine.stop_monitoring().unwrap();
+        drop(engine);
+        let reopened = engine_in(&dir).unwrap();
+        assert_eq!(seconds(&reopened), 4.0);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
+    #[test]
+    fn monitored_hours_split_at_the_viewers_local_midnight() {
+        let (engine, dir) = temp_engine();
+        let midnight = "2026-07-23T07:00:00Z"
+            .parse::<DateTime<Utc>>()
+            .unwrap()
+            .timestamp_millis();
+        engine.start_monitoring(midnight - 1000, 0).unwrap();
+        engine.push_pcm_16k(vec![0.0; 48_000]).unwrap();
+        let seconds =
+            |now, offset| engine.history(1, now, offset).unwrap().monitored_hours * 3600.0;
+        assert_eq!(seconds(midnight, -420), 0.0);
+        assert_eq!(seconds(midnight + 1000, -420), 1.0);
+        assert_eq!(seconds(midnight + 2000, -420), 2.0);
+        assert_eq!(seconds(midnight + 2000, 0), 3.0);
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
     }

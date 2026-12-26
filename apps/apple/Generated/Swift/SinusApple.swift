@@ -3612,11 +3612,7 @@ public struct HistorySnapshot: Equatable, Hashable {
     public let needsReview: [AppleReviewItem]
     public let congestionScorePerMonitoredHour: Double
     /**
-     * Hours elapsed since local midnight, unclamped — so a UI can say "3.2
-     * monitored hours" next to the score instead of showing a rate with no
-     * denominator. `congestion_score_per_monitored_hour` divides by a clamped
-     * version of this internally (to stay finite moments after midnight); this
-     * field reports the real elapsed time, including a true zero.
+     * Hours of audio monitored today on this device, excluding pauses and training.
      */
     public let monitoredHours: Double
 
@@ -3628,11 +3624,7 @@ public struct HistorySnapshot: Equatable, Hashable {
          * events qualify, and in what order, is `sinus_app::review`'s decision.
          */needsReview: [AppleReviewItem], congestionScorePerMonitoredHour: Double,
         /**
-         * Hours elapsed since local midnight, unclamped — so a UI can say "3.2
-         * monitored hours" next to the score instead of showing a rate with no
-         * denominator. `congestion_score_per_monitored_hour` divides by a clamped
-         * version of this internally (to stay finite moments after midnight); this
-         * field reports the real elapsed time, including a true zero.
+         * Hours of audio monitored today on this device, excluding pauses and training.
          */monitoredHours: Double) {
         self.today = today
         self.days = days

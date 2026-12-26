@@ -140,6 +140,7 @@ impl SyncStatus {
 /// Shared status cells. Clone to hand a view to another thread.
 #[derive(Clone)]
 pub struct SharedStatus {
+    pub coverage: sinus_app::coverage::Coverage,
     model: Arc<AtomicU8>,
     sync: Arc<AtomicU8>,
     pending: Arc<AtomicUsize>,
@@ -174,6 +175,7 @@ pub struct SharedStatus {
 impl Default for SharedStatus {
     fn default() -> Self {
         SharedStatus {
+            coverage: Default::default(),
             model: Arc::new(AtomicU8::new(ModelStatus::Heuristic.to_u8())),
             sync: Arc::new(AtomicU8::new(SyncStatus::Idle.to_u8())),
             pending: Arc::new(AtomicUsize::new(0)),

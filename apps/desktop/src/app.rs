@@ -149,7 +149,7 @@ struct HistorySnapshot {
     generation: usize,
     day: Option<chrono::NaiveDate>,
     refreshed_at: Option<std::time::Instant>,
-    today: std::collections::HashMap<EventType, i64>,
+    today: state::Today,
     histogram: Vec<state::DayCount>,
     recent: Vec<Event>,
     needs_review: Vec<ReviewItem>,
@@ -573,7 +573,8 @@ impl SinusApp {
             return;
         }
 
-        self.history.today = state::today_counts_at_offset(&self.store, now, offset);
+        self.history.today = state::today_summary(&self.store, &self.shared.coverage, now, offset)
+            .unwrap_or_default();
         self.history.histogram = state::daily_histogram_at_offset(&self.store, 7, now, offset);
         self.history.recent = self
             .store
@@ -588,7 +589,7 @@ impl SinusApp {
     fn draw_history(&mut self, ui: &mut egui::Ui) {
         let now = Utc::now();
         self.refresh_history_if_needed(now);
-        let today = &self.history.today;
+        let today = &self.history.today.counts;
 
         ui.heading("Today");
         ui.horizontal_wrapped(|ui| {
@@ -609,13 +610,20 @@ impl SinusApp {
                 ui.label("no events yet today");
             }
         });
-        let monitored_hours = (now - state::local_midnight_at_offset(now, local_offset_minutes()))
-            .num_minutes() as f64
-            / 60.0;
-        ui.label(format!(
-            "congestion score: {:.2} / monitored hour",
-            state::congestion_score(today, monitored_hours.max(0.1))
-        ));
+        let hours = self.history.today.monitored_hours;
+        if hours == 0.0 {
+            ui.label("No monitoring time recorded today");
+        } else if hours < 0.1 {
+            ui.label(format!(
+                "Monitored for {:.0} seconds today. Score available after 6 minutes.",
+                (hours * 3600.0).max(1.0)
+            ));
+        } else {
+            ui.label(format!(
+                "congestion score: {:.2} / monitored hour ({hours:.1} hours monitored)",
+                self.history.today.score
+            ));
+        }
 
         ui.separator();
         ui.heading("Last 7 days");
