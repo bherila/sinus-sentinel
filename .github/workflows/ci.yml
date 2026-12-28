@@ -20,6 +20,18 @@ jobs:
           test "$(make -n build)" = "cargo build --workspace --locked --exclude sinus-desktop"
           test "$(make -n test)" = "cargo test --workspace --locked --exclude sinus-desktop"
 
+      - name: Check Cargo discovery with only rustup linked
+        run: |
+          tools=$(mktemp -d)
+          mkdir "$tools/bin" "$tools/rust"
+          ln -s "$(command -v make)" "$tools/bin/make"
+          ln -s "$(command -v uname)" "$tools/bin/uname"
+          ln -s /bin/true "$tools/rust/cargo"
+          touch "$tools/rust/rustup"
+          chmod +x "$tools/rust/rustup"
+          ln -s "$tools/rust/rustup" "$tools/bin/rustup"
+          PATH="$tools/bin" make test
+
   # Core + CLI on all three target OSes. These build with default features (no
   # cpal/ONNX system libs required), plus a compile-check of the ort-backed
   # `onnx` feature (load-dynamic needs no runtime at build time).

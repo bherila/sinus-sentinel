@@ -226,7 +226,9 @@ cargo run -p sinus-cli --features onnx -- \
 
 ## Development
 
-With stable Rust on your PATH, run these from the repository root.
+Install stable Rust, then run these from the repository root. Make uses Cargo
+from your PATH first. If Homebrew links only `rustup`, Make also checks for
+Cargo beside the linked executable.
 
 ```bash
 make          # show help without launching an app or simulator

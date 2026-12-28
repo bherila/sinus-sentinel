@@ -11,6 +11,17 @@ help:
 	@echo 'make apple-test           Run just the Swift model tests'
 	@echo 'make apple-bindings-check Regenerate the tracked Swift bindings'
 
+# Homebrew can link rustup alone while keeping Cargo beside its real binary.
+# Respect a configured Cargo, and never add an empty directory to PATH.
+CARGO := cargo
+ifeq ($(shell command -v cargo 2>/dev/null),)
+RUSTUP_BIN := $(dir $(realpath $(shell command -v rustup 2>/dev/null)))
+ifneq ($(wildcard $(addsuffix cargo,$(RUSTUP_BIN))),)
+CARGO := $(RUSTUP_BIN)cargo
+export PATH := $(PATH):$(RUSTUP_BIN)
+endif
+endif
+
 HOST_OS := $(shell uname -s)
 # The tray client requires a desktop stack absent on headless Linux.
 ifeq ($(HOST_OS),Linux)
@@ -21,11 +32,11 @@ ifeq ($(HOST_OS),Darwin)
 build: apple-macos-build
 else
 build:
-	cargo build --workspace --locked $(WORKSPACE_FLAGS)
+	$(CARGO) build --workspace --locked $(WORKSPACE_FLAGS)
 endif
 
 test:
-	cargo test --workspace --locked $(WORKSPACE_FLAGS)
+	$(CARGO) test --workspace --locked $(WORKSPACE_FLAGS)
 ifeq ($(HOST_OS),Darwin)
 	$(MAKE) apple-test
 endif
@@ -62,8 +73,8 @@ UNIFFI_LIB := target/debug/libsinus_apple.$(UNIFFI_LIB_EXT)
 BINDGEN := target/debug/uniffi-bindgen-swift
 
 apple-bindings-check:
-	cargo build --locked -p sinus-apple
-	cargo build --locked -p uniffi-bindgen-swift
+	$(CARGO) build --locked -p sinus-apple
+	$(CARGO) build --locked -p uniffi-bindgen-swift
 	$(BINDGEN) --swift-sources $(UNIFFI_LIB) apps/apple/Generated/Swift
 	$(BINDGEN) --headers $(UNIFFI_LIB) apps/apple/Generated/Headers
 	$(BINDGEN) --modulemap --xcframework --module-name SinusAppleFFI --modulemap-filename module.modulemap $(UNIFFI_LIB) apps/apple/Generated/Modules
