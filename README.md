@@ -226,6 +226,22 @@ cargo run -p sinus-cli --features onnx -- \
 
 ## Development
 
+Install stable Rust, then run these from the repository root. Make uses Cargo
+from your PATH first. If Homebrew links only `rustup`, Make also checks for
+Cargo beside the linked executable.
+
+```bash
+make          # show help without launching an app or simulator
+make build    # build the native SwiftUI app on Mac, the Rust workspace elsewhere
+make test     # run the Rust workspace tests and, on Mac, the Swift model tests
+```
+
+On macOS, the Swift steps need Xcode. The built app is at
+`.build/apple/macos/SinusSentinel.app`. Use `make apple-ios-build` to build
+for the simulator or the explicit [run commands](#the-macos-and-iphone-swiftui-client)
+to launch a client. On Linux both shortcuts skip the tray app so they work
+without a desktop stack. For Rust-only development, use Cargo directly.
+
 ```bash
 cargo test --workspace          # includes the golden-WAV corpus test
 cargo clippy --workspace --all-targets --all-features
