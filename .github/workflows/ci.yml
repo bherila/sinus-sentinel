@@ -14,6 +14,11 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --check
+      - name: Check make shortcuts without launching a client
+        run: |
+          diff <(make -n) <(make -n help)
+          test "$(make -n build)" = "cargo build --workspace --locked --exclude sinus-desktop"
+          test "$(make -n test)" = "cargo test --workspace --locked --exclude sinus-desktop"
 
   # Core + CLI on all three target OSes. These build with default features (no
   # cpal/ONNX system libs required), plus a compile-check of the ort-backed
@@ -66,7 +71,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: make apple-ios-build
-      - run: make apple-macos-build
+      - run: make build
       - run: make apple-test
 
   # cpal live capture + the egui/tray desktop shell need a display/audio stack
